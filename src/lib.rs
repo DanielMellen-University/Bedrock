@@ -3,6 +3,8 @@
 //! The crate is a skeleton for now. See `DESIGN.md`, `ROADMAP.md` and
 //! `BACKLOG.md` for the plan.
 
+pub mod lexer;
+
 /// Returns the crate version from `Cargo.toml`.
 pub fn version() -> &'static str {
     env!("CARGO_PKG_VERSION")
