@@ -1,0 +1,58 @@
+# Bedrock design
+
+This doc explains what Bedrock is, the decisions that are locked, and the ideas you need to understand to follow the code.
+
+## What it is
+
+Bedrock is a small relational database you can link into a program, the way SQLite works, plus a command-line shell for typing SQL. There is no server. A program opens a database file and runs SQL against it.
+
+Data is stored on disk in fixed-size pages arranged as a B-tree. Every change goes into a write-ahead log before it touches the main file, so if the program crashes or the power goes out, Bedrock replays the log on startup and nothing that was committed is lost.
+
+## Locked decisions
+
+| Decision | Choice |
+| --- | --- |
+| Language | Rust |
+| Shape | Embedded library plus a CLI shell |
+| Storage | B-tree pages on disk, write-ahead log, crash recovery |
+| Concurrency | One writer, many readers. MVCC is a later backlog item. |
+| SQL | CREATE TABLE, INSERT, SELECT with WHERE, UPDATE, DELETE, indexes, joins, and aggregates (COUNT, SUM, AVG, MIN, MAX, GROUP BY) |
+
+These decisions only change if Daniel changes them. The order of backlog items can change.
+
+## How it works
+
+From the bottom up:
+
+1. **Pager.** The database file is split into fixed 4 KiB pages. The pager reads and writes one page at a time by page number, and a file header at the start records things like the file format and the root page of the tree.
+2. **Buffer pool.** Disk is slow, so the buffer pool keeps recently used pages in memory. It tracks which pages were changed (dirty pages) and, when it is full, evicts the page that was used least recently (LRU). Dirty pages are written to disk on flush.
+3. **B-tree.** Tables and indexes are B-trees. Leaf nodes hold keys and rows in sorted order, and internal nodes hold keys that point to child pages. A lookup walks down from the root, so it only reads a few pages even in a big table. When a node fills up, it splits into two and pushes a key up to its parent. Deletes merge or borrow from sibling nodes to keep the tree balanced.
+4. **Write-ahead log (WAL).** Before a changed page is written to the main file, a record describing the change is appended to the log. On startup after a crash, recovery redoes changes from committed transactions and undoes changes from transactions that never committed. Checkpoints copy logged changes into the main file and trim the log.
+5. **SQL front end.** A lexer splits SQL text into tokens, and a parser turns the tokens into a syntax tree. Bad SQL gives an error with a line and column.
+6. **Catalog.** Table and index definitions are stored inside the database itself, so they survive a reopen. Column types are INTEGER, REAL, TEXT and BLOB.
+7. **Executor.** Runs the statements: INSERT, SELECT with WHERE, UPDATE, DELETE, joins and aggregates. A later item adds ORDER BY and LIMIT.
+8. **Concurrency.** A reader-writer lock lets many readers run together while writers go one at a time.
+9. **CLI shell.** An interactive prompt for typing SQL, with extras like `.tables`, `.schema`, timing and CSV import later.
+
+## How a query runs
+
+SQL text, to tokens (lexer), to a syntax tree (parser), to a plan that uses the catalog, to reading and writing B-tree pages through the buffer pool, with every change logged first.
+
+## Dependencies
+
+- Nothing blocks Bedrock.
+- Ballot uses Bedrock for storage (backlog item 19). Until then Ballot uses an in-memory stand-in, so neither project waits on the other.
+
+## Concepts to understand
+
+- Why databases store data in fixed-size pages, and what the buffer pool does.
+- How a B-tree finds a key in a few page reads, and what happens when a node splits.
+- Why the write-ahead log is written before the data page, and how redo and undo recover after a crash.
+- What one writer and many readers allows, and what MVCC would add.
+- How a SQL string goes from text to a syntax tree to reading B-tree pages.
+
+## Main risks
+
+- Crash recovery is the hardest part, and bugs hide until a crash happens. The random crash test in backlog item 7 needs to exist before recovery is called done.
+- Joins plus aggregates make the query engine about twice as big. Keep them to simple plans first.
+- Scope creep toward full SQL. Stick to the locked list.
