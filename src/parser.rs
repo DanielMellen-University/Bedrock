@@ -6,8 +6,37 @@
 
 use std::fmt;
 
-use crate::ast::{BinaryOp, Expr, Literal, UnaryOp};
+use crate::ast::{
+    BinaryOp, ColumnDef, CreateIndex, CreateTable, DataType, Expr, Literal, Statement, UnaryOp,
+};
 use crate::lexer::{Token, TokenKind, lex, LexError};
+
+/// Parse one SQL statement from text, e.g. `SELECT * FROM users`.
+pub fn parse_statement(input: &str) -> Result<Statement, ParseError> {
+    let tokens = lex(input)?;
+    let mut parser = Parser::new(tokens);
+    let statement = parser.parse_one_statement()?;
+    parser.expect_eof()?;
+    Ok(statement)
+}
+
+/// Parse SQL text into statements, separated by `;`. An empty input parses
+/// to no statements, and a trailing `;` is allowed.
+pub fn parse_sql(input: &str) -> Result<Vec<Statement>, ParseError> {
+    let tokens = lex(input)?;
+    let mut parser = Parser::new(tokens);
+    let mut statements = Vec::new();
+    while !parser.at_eof() {
+        if parser.eat_kind(&TokenKind::Semicolon) {
+            continue;
+        }
+        statements.push(parser.parse_one_statement()?);
+        if !parser.at_eof() {
+            parser.expect_kind(&TokenKind::Semicolon)?;
+        }
+    }
+    Ok(statements)
+}
 
 /// A parse error, with the 1-based line and column where it happened.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -380,6 +409,199 @@ impl Parser {
         self.expect_kind(&TokenKind::RParen)?;
         Ok(Expr::Function { name, args, distinct, star })
     }
+
+    /// Parse one statement starting at the current token.
+    pub fn parse_one_statement(&mut self) -> Result<Statement, ParseError> {
+        if self.at_keyword("CREATE") {
+            self.parse_create()
+        } else if self.at_keyword("INSERT") {
+            self.parse_insert()
+        } else if self.at_keyword("SELECT") {
+            Ok(Statement::Select(Box::new(self.parse_select()?)))
+        } else if self.at_keyword("UPDATE") {
+            self.parse_update()
+        } else if self.at_keyword("DELETE") {
+            self.parse_delete()
+        } else if self.at_keyword("DROP") {
+            self.parse_drop()
+        } else {
+            self.error(&format!(
+                "expected a statement, found {}",
+                self.describe_peek()
+            ))
+        }
+    }
+
+    fn parse_create(&mut self) -> Result<Statement, ParseError> {
+        self.expect_keyword("CREATE")?;
+        let unique = self.eat_keyword("UNIQUE");
+        if self.at_keyword("TABLE") {
+            if unique {
+                return self.error("UNIQUE is not valid before TABLE");
+            }
+            Ok(Statement::CreateTable(self.parse_create_table()?))
+        } else if self.at_keyword("INDEX") {
+            Ok(Statement::CreateIndex(self.parse_create_index(unique)?))
+        } else {
+            self.error(&format!(
+                "expected TABLE or INDEX after CREATE, found {}",
+                self.describe_peek()
+            ))
+        }
+    }
+
+    fn parse_if_not_exists(&mut self) -> Result<bool, ParseError> {
+        if self.eat_keyword("IF") {
+            self.expect_keyword("NOT")?;
+            self.expect_keyword("EXISTS")?;
+            Ok(true)
+        } else {
+            Ok(false)
+        }
+    }
+
+    fn parse_create_table(&mut self) -> Result<CreateTable, ParseError> {
+        self.expect_keyword("TABLE")?;
+        let if_not_exists = self.parse_if_not_exists()?;
+        let name = self.expect_ident()?;
+        self.expect_kind(&TokenKind::LParen)?;
+        let mut columns = Vec::new();
+        let mut primary_key = Vec::new();
+        let mut unique_keys = Vec::new();
+        loop {
+            if self.at_keyword("PRIMARY") {
+                self.next();
+                self.expect_keyword("KEY")?;
+                primary_key = self.parse_ident_list()?;
+            } else if self.at_keyword("UNIQUE") {
+                self.next();
+                unique_keys.push(self.parse_ident_list()?);
+            } else if self.at_keyword("CONSTRAINT") {
+                self.next();
+                let _constraint_name = self.expect_ident()?;
+                if self.at_keyword("PRIMARY") {
+                    self.next();
+                    self.expect_keyword("KEY")?;
+                    primary_key = self.parse_ident_list()?;
+                } else if self.at_keyword("UNIQUE") {
+                    self.next();
+                    unique_keys.push(self.parse_ident_list()?);
+                } else {
+                    return self.error("only PRIMARY KEY and UNIQUE constraints are supported");
+                }
+            } else if self.at_keyword("FOREIGN") || self.at_keyword("CHECK") {
+                return self.error("FOREIGN KEY and CHECK constraints are not supported yet");
+            } else {
+                columns.push(self.parse_column_def()?);
+            }
+            if !self.eat_kind(&TokenKind::Comma) {
+                break;
+            }
+        }
+        self.expect_kind(&TokenKind::RParen)?;
+        Ok(CreateTable { name, if_not_exists, columns, primary_key, unique_keys })
+    }
+
+    fn parse_ident_list(&mut self) -> Result<Vec<String>, ParseError> {
+        self.expect_kind(&TokenKind::LParen)?;
+        let mut names = Vec::new();
+        loop {
+            names.push(self.expect_ident()?);
+            if !self.eat_kind(&TokenKind::Comma) {
+                break;
+            }
+        }
+        self.expect_kind(&TokenKind::RParen)?;
+        Ok(names)
+    }
+
+    fn parse_column_def(&mut self) -> Result<ColumnDef, ParseError> {
+        let name = self.expect_ident()?;
+        let data_type = self.parse_data_type()?;
+        let mut column = ColumnDef::new(&name, data_type);
+        loop {
+            if self.at_keyword("PRIMARY") {
+                self.next();
+                self.expect_keyword("KEY")?;
+                column.primary_key = true;
+            } else if self.at_keyword("NOT") {
+                self.next();
+                self.expect_keyword("NULL")?;
+                column.not_null = true;
+            } else if self.eat_keyword("NULL") {
+                // Explicitly nullable: the default, nothing to record.
+            } else if self.eat_keyword("UNIQUE") {
+                column.unique = true;
+            } else if self.eat_keyword("DEFAULT") {
+                column.default = Some(self.parse_expr()?);
+            } else if self.eat_keyword("AUTOINCREMENT") {
+                // Accepted for compatibility; Bedrock has no rowid yet.
+            } else if self.at_keyword("CHECK") || self.at_keyword("REFERENCES") {
+                return self.error("CHECK and REFERENCES constraints are not supported yet");
+            } else {
+                break;
+            }
+        }
+        Ok(column)
+    }
+
+    fn parse_data_type(&mut self) -> Result<DataType, ParseError> {
+        if self.eat_keyword("INTEGER") {
+            Ok(DataType::Integer)
+        } else if self.eat_keyword("REAL") {
+            Ok(DataType::Real)
+        } else if self.eat_keyword("TEXT") {
+            Ok(DataType::Text)
+        } else if self.eat_keyword("BLOB") {
+            Ok(DataType::Blob)
+        } else {
+            self.error(&format!(
+                "expected a column type (INTEGER, REAL, TEXT or BLOB), found {}",
+                self.describe_peek()
+            ))
+        }
+    }
+
+    fn parse_create_index(&mut self, unique: bool) -> Result<CreateIndex, ParseError> {
+        self.expect_keyword("INDEX")?;
+        let if_not_exists = self.parse_if_not_exists()?;
+        let name = self.expect_ident()?;
+        self.expect_keyword("ON")?;
+        let table = self.expect_ident()?;
+        self.expect_kind(&TokenKind::LParen)?;
+        let mut columns = Vec::new();
+        loop {
+            columns.push(self.expect_ident()?);
+            // A sort direction is allowed but not stored yet.
+            let _ = self.eat_keyword("ASC");
+            let _ = self.eat_keyword("DESC");
+            if !self.eat_kind(&TokenKind::Comma) {
+                break;
+            }
+        }
+        self.expect_kind(&TokenKind::RParen)?;
+        Ok(CreateIndex { unique, name, if_not_exists, table, columns })
+    }
+
+    fn parse_insert(&mut self) -> Result<Statement, ParseError> {
+        self.error("INSERT is not parsed yet")
+    }
+
+    fn parse_select(&mut self) -> Result<crate::ast::Select, ParseError> {
+        self.error("SELECT is not parsed yet")
+    }
+
+    fn parse_update(&mut self) -> Result<Statement, ParseError> {
+        self.error("UPDATE is not parsed yet")
+    }
+
+    fn parse_delete(&mut self) -> Result<Statement, ParseError> {
+        self.error("DELETE is not parsed yet")
+    }
+
+    fn parse_drop(&mut self) -> Result<Statement, ParseError> {
+        self.error("DROP is not parsed yet")
+    }
 }
 
 /// Decode an even-length hex string into bytes. The lexer already checked
@@ -480,5 +702,55 @@ mod tests {
     #[test]
     fn trailing_tokens_are_an_error() {
         assert!(parse_expression("1 2").is_err());
+    }
+
+    #[test]
+    fn create_table_parses_columns_and_constraints() {
+        let statement = parse_statement(
+            "CREATE TABLE IF NOT EXISTS users (id INTEGER PRIMARY KEY, \
+             name TEXT NOT NULL, score REAL DEFAULT 0.0, data BLOB UNIQUE, \
+             PRIMARY KEY (id), UNIQUE (name))",
+        )
+        .unwrap();
+        let Statement::CreateTable(table) = statement else {
+            panic!("expected a CREATE TABLE statement");
+        };
+        assert_eq!(table.name, "users");
+        assert!(table.if_not_exists);
+        assert_eq!(table.columns.len(), 4);
+        assert!(table.columns[0].primary_key);
+        assert!(table.columns[1].not_null);
+        assert_eq!(table.columns[2].default, Some(Expr::Literal(Literal::Real(0.0))));
+        assert!(table.columns[3].unique);
+        assert_eq!(table.primary_key, vec!["id"]);
+        assert_eq!(table.unique_keys, vec![vec!["name".to_string()]]);
+    }
+
+    #[test]
+    fn create_index_parses() {
+        let statement =
+            parse_statement("CREATE UNIQUE INDEX idx_name ON users (name)").unwrap();
+        let Statement::CreateIndex(index) = statement else {
+            panic!("expected a CREATE INDEX statement");
+        };
+        assert!(index.unique);
+        assert_eq!(index.table, "users");
+        assert_eq!(index.columns, vec!["name"]);
+    }
+
+    #[test]
+    fn parse_sql_splits_statements() {
+        let statements = parse_sql(
+            "CREATE TABLE t (id INTEGER); CREATE INDEX i ON t (id);",
+        )
+        .unwrap();
+        assert_eq!(statements.len(), 2);
+        assert!(parse_sql("").unwrap().is_empty());
+    }
+
+    #[test]
+    fn bad_column_type_reports_position() {
+        let err = parse_statement("CREATE TABLE t (id VARCHAR)").unwrap_err();
+        assert_eq!((err.line, err.column), (1, 20));
     }
 }
