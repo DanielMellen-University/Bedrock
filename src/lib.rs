@@ -5,6 +5,9 @@
 
 pub mod ast;
 pub mod lexer;
+pub mod parser;
+
+pub use parser::{ParseError, parse_expression};
 
 /// Returns the crate version from `Cargo.toml`.
 pub fn version() -> &'static str {
