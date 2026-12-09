@@ -1,6 +1,6 @@
 # Bedrock roadmap
 
-Target for the portfolio projects: January 7, 2027, working as fast as possible while keeping quality checked.
+Pace: as fast as possible while keeping quality checked.
 
 ## M1. Storage core
 
