@@ -281,27 +281,4 @@ mod tests {
         };
         assert_eq!(aliased.effective_name(), "u");
     }
-
-    #[test]
-    fn expression_tree_builds() {
-        let expr = Expr::Binary {
-            op: BinaryOp::And,
-            left: Box::new(Expr::Binary {
-                op: BinaryOp::Gt,
-                left: Box::new(Expr::column("age")),
-                right: Box::new(Expr::Literal(Literal::Integer(18))),
-            }),
-            right: Box::new(Expr::IsNull {
-                expr: Box::new(Expr::column("name")),
-                negated: true,
-            }),
-        };
-        assert!(matches!(
-            expr,
-            Expr::Binary {
-                op: BinaryOp::And,
-                ..
-            }
-        ));
-    }
 }

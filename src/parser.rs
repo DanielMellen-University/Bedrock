@@ -1015,6 +1015,72 @@ mod tests {
     }
 
     #[test]
+    fn arithmetic_precedence_mul_binds_tighter_than_add() {
+        // `1 + 2 * 3` parses as `1 + (2 * 3)`, not `(1 + 2) * 3`.
+        let expr = parse_expression("1 + 2 * 3").unwrap();
+        assert!(matches!(
+            expr,
+            Expr::Binary {
+                op: BinaryOp::Add,
+                ..
+            }
+        ));
+        if let Expr::Binary { right, .. } = expr {
+            assert!(matches!(
+                *right,
+                Expr::Binary {
+                    op: BinaryOp::Mul,
+                    ..
+                }
+            ));
+        }
+        // The mirror: `1 * 2 + 3` parses as `(1 * 2) + 3`.
+        let expr = parse_expression("1 * 2 + 3").unwrap();
+        assert!(matches!(
+            expr,
+            Expr::Binary {
+                op: BinaryOp::Add,
+                ..
+            }
+        ));
+        if let Expr::Binary { left, .. } = expr {
+            assert!(matches!(
+                *left,
+                Expr::Binary {
+                    op: BinaryOp::Mul,
+                    ..
+                }
+            ));
+        }
+        // Comparison binds tighter than `AND`: `a > 1 AND b < 2` is
+        // `(a > 1) AND (b < 2)`.
+        let expr = parse_expression("a > 1 AND b < 2").unwrap();
+        assert!(matches!(
+            expr,
+            Expr::Binary {
+                op: BinaryOp::And,
+                ..
+            }
+        ));
+        if let Expr::Binary { left, right, .. } = expr {
+            assert!(matches!(
+                *left,
+                Expr::Binary {
+                    op: BinaryOp::Gt,
+                    ..
+                }
+            ));
+            assert!(matches!(
+                *right,
+                Expr::Binary {
+                    op: BinaryOp::Lt,
+                    ..
+                }
+            ));
+        }
+    }
+
+    #[test]
     fn not_applies_to_a_comparison() {
         let expr = parse_expression("NOT a = b").unwrap();
         assert!(matches!(
