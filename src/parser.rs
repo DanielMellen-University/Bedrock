@@ -7,7 +7,7 @@
 use std::fmt;
 
 use crate::ast::{
-    BinaryOp, ColumnDef, CreateIndex, CreateTable, DataType, Expr, Join, JoinKind, Literal,
+    BinaryOp, ColumnDef, CreateIndex, CreateTable, DataType, Expr, Insert, Join, JoinKind, Literal,
     OrderBy, Select, SelectItem, Statement, TableRef, UnaryOp,
 };
 use crate::lexer::{LexError, Token, TokenKind, lex};
@@ -675,7 +675,63 @@ impl Parser {
     }
 
     fn parse_insert(&mut self) -> Result<Statement, ParseError> {
-        self.error("INSERT is not parsed yet")
+        self.expect_keyword("INSERT")?;
+        self.expect_keyword("INTO")?;
+        let table = self.expect_ident()?;
+        let columns = if self.eat_kind(&TokenKind::LParen) {
+            let mut columns = Vec::new();
+            loop {
+                columns.push(self.expect_ident()?);
+                if !self.eat_kind(&TokenKind::Comma) {
+                    break;
+                }
+            }
+            self.expect_kind(&TokenKind::RParen)?;
+            columns
+        } else {
+            Vec::new()
+        };
+        if self.at_keyword("SELECT") {
+            let select = self.parse_select()?;
+            return Ok(Statement::Insert(Insert {
+                table,
+                columns,
+                rows: Vec::new(),
+                select: Some(Box::new(select)),
+            }));
+        }
+        if self.eat_keyword("DEFAULT") {
+            self.expect_keyword("VALUES")?;
+            return Ok(Statement::Insert(Insert {
+                table,
+                columns,
+                rows: Vec::new(),
+                select: None,
+            }));
+        }
+        self.expect_keyword("VALUES")?;
+        let mut rows = Vec::new();
+        loop {
+            self.expect_kind(&TokenKind::LParen)?;
+            let mut row = Vec::new();
+            loop {
+                row.push(self.parse_expr()?);
+                if !self.eat_kind(&TokenKind::Comma) {
+                    break;
+                }
+            }
+            self.expect_kind(&TokenKind::RParen)?;
+            rows.push(row);
+            if !self.eat_kind(&TokenKind::Comma) {
+                break;
+            }
+        }
+        Ok(Statement::Insert(Insert {
+            table,
+            columns,
+            rows,
+            select: None,
+        }))
     }
 
     fn parse_select(&mut self) -> Result<Select, ParseError> {
@@ -1100,6 +1156,52 @@ mod tests {
         };
         assert!(select.limit.is_none());
         assert_eq!(select.offset, Some(Expr::Literal(Literal::Integer(3))));
+    }
+
+    #[test]
+    fn insert_values_single_and_multi_row() {
+        let statement =
+            parse_statement("INSERT INTO users (id, name) VALUES (1, 'ada'), (2, 'grace')")
+                .unwrap();
+        let Statement::Insert(insert) = statement else {
+            panic!("expected an INSERT statement");
+        };
+        assert_eq!(insert.table, "users");
+        assert_eq!(insert.columns, vec!["id", "name"]);
+        assert_eq!(insert.rows.len(), 2);
+        assert_eq!(insert.rows[0][0], Expr::Literal(Literal::Integer(1)));
+        assert_eq!(
+            insert.rows[0][1],
+            Expr::Literal(Literal::Text("ada".to_string()))
+        );
+        assert!(insert.select.is_none());
+
+        let statement = parse_statement("INSERT INTO t VALUES (NULL, ?, 1.5)").unwrap();
+        let Statement::Insert(insert) = statement else {
+            panic!("expected an INSERT statement");
+        };
+        assert!(insert.columns.is_empty());
+        assert_eq!(insert.rows.len(), 1);
+        assert_eq!(insert.rows[0][1], Expr::Placeholder);
+    }
+
+    #[test]
+    fn insert_from_select_and_default_values() {
+        let statement =
+            parse_statement("INSERT INTO archive SELECT id, name FROM users WHERE active = 1")
+                .unwrap();
+        let Statement::Insert(insert) = statement else {
+            panic!("expected an INSERT statement");
+        };
+        assert!(insert.rows.is_empty());
+        assert!(insert.select.is_some());
+
+        let statement = parse_statement("INSERT INTO t DEFAULT VALUES").unwrap();
+        let Statement::Insert(insert) = statement else {
+            panic!("expected an INSERT statement");
+        };
+        assert!(insert.rows.is_empty());
+        assert!(insert.select.is_none());
     }
 
     #[test]
