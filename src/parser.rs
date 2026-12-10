@@ -7,7 +7,8 @@
 use std::fmt;
 
 use crate::ast::{
-    BinaryOp, ColumnDef, CreateIndex, CreateTable, DataType, Expr, Literal, Statement, UnaryOp,
+    BinaryOp, ColumnDef, CreateIndex, CreateTable, DataType, Expr, Join, JoinKind, Literal,
+    OrderBy, Select, SelectItem, Statement, TableRef, UnaryOp,
 };
 use crate::lexer::{LexError, Token, TokenKind, lex};
 
@@ -98,6 +99,14 @@ impl Parser {
 
     fn peek_kind(&self) -> &TokenKind {
         &self.peek().kind
+    }
+
+    /// The token `offset` places ahead, or the last token (the `Eof`) when
+    /// past the end. Used for two-token lookahead in the `SELECT` list.
+    fn peek_at(&self, offset: usize) -> &Token {
+        self.tokens
+            .get(self.pos + offset)
+            .unwrap_or_else(|| self.tokens.last().unwrap())
     }
 
     fn next(&mut self) -> Token {
@@ -669,8 +678,154 @@ impl Parser {
         self.error("INSERT is not parsed yet")
     }
 
-    fn parse_select(&mut self) -> Result<crate::ast::Select, ParseError> {
-        self.error("SELECT is not parsed yet")
+    fn parse_select(&mut self) -> Result<Select, ParseError> {
+        self.expect_keyword("SELECT")?;
+        let distinct = self.eat_keyword("DISTINCT");
+        let mut items = Vec::new();
+        loop {
+            items.push(self.parse_select_item()?);
+            if !self.eat_kind(&TokenKind::Comma) {
+                break;
+            }
+        }
+        let from = if self.eat_keyword("FROM") {
+            Some(self.parse_table_ref()?)
+        } else {
+            None
+        };
+        let mut joins = Vec::new();
+        while self.at_keyword("JOIN")
+            || self.at_keyword("INNER")
+            || self.at_keyword("LEFT")
+            || self.at_keyword("CROSS")
+        {
+            joins.push(self.parse_join()?);
+        }
+        let where_clause = if self.eat_keyword("WHERE") {
+            Some(self.parse_expr()?)
+        } else {
+            None
+        };
+        let group_by = if self.eat_keyword("GROUP") {
+            self.expect_keyword("BY")?;
+            let mut exprs = Vec::new();
+            loop {
+                exprs.push(self.parse_expr()?);
+                if !self.eat_kind(&TokenKind::Comma) {
+                    break;
+                }
+            }
+            exprs
+        } else {
+            Vec::new()
+        };
+        let having = if self.eat_keyword("HAVING") {
+            Some(self.parse_expr()?)
+        } else {
+            None
+        };
+        let mut order_by = Vec::new();
+        if self.eat_keyword("ORDER") {
+            self.expect_keyword("BY")?;
+            loop {
+                let expr = self.parse_expr()?;
+                let descending = if self.eat_keyword("DESC") {
+                    true
+                } else {
+                    let _ = self.eat_keyword("ASC");
+                    false
+                };
+                order_by.push(OrderBy { expr, descending });
+                if !self.eat_kind(&TokenKind::Comma) {
+                    break;
+                }
+            }
+        }
+        let limit = if self.eat_keyword("LIMIT") {
+            Some(self.parse_expr()?)
+        } else {
+            None
+        };
+        let offset = if self.eat_keyword("OFFSET") {
+            Some(self.parse_expr()?)
+        } else {
+            None
+        };
+        Ok(Select {
+            distinct,
+            items,
+            from,
+            joins,
+            where_clause,
+            group_by,
+            having,
+            order_by,
+            limit,
+            offset,
+        })
+    }
+
+    /// One item in a `SELECT` list: `*`, `table.*`, or an expression with
+    /// an optional alias (`AS name` or a bare identifier).
+    fn parse_select_item(&mut self) -> Result<SelectItem, ParseError> {
+        if self.eat_kind(&TokenKind::Star) {
+            return Ok(SelectItem::Star);
+        }
+        if self.peek().is_ident()
+            && self.peek_at(1).kind == TokenKind::Dot
+            && self.peek_at(2).kind == TokenKind::Star
+        {
+            let table = self.next().text;
+            self.next();
+            self.next();
+            return Ok(SelectItem::TableStar(table));
+        }
+        let expr = self.parse_expr()?;
+        let alias = if self.eat_keyword("AS") {
+            Some(self.expect_ident()?)
+        } else if self.peek().is_ident() {
+            Some(self.next().text)
+        } else {
+            None
+        };
+        Ok(SelectItem::Expr { expr, alias })
+    }
+
+    /// A table in a `FROM` or `JOIN` clause, with an optional alias.
+    fn parse_table_ref(&mut self) -> Result<TableRef, ParseError> {
+        let name = self.expect_ident()?;
+        let alias = if self.eat_keyword("AS") {
+            Some(self.expect_ident()?)
+        } else if self.peek().is_ident() {
+            Some(self.next().text)
+        } else {
+            None
+        };
+        Ok(TableRef { name, alias })
+    }
+
+    /// One `JOIN ... ON ...` clause. `CROSS JOIN` has no condition.
+    fn parse_join(&mut self) -> Result<Join, ParseError> {
+        let kind = if self.eat_keyword("CROSS") {
+            self.expect_keyword("JOIN")?;
+            JoinKind::Cross
+        } else if self.eat_keyword("LEFT") {
+            let _ = self.eat_keyword("OUTER");
+            self.expect_keyword("JOIN")?;
+            JoinKind::Left
+        } else {
+            let _ = self.eat_keyword("INNER");
+            self.expect_keyword("JOIN")?;
+            JoinKind::Inner
+        };
+        let table = self.parse_table_ref()?;
+        let on = if kind == JoinKind::Cross {
+            None
+        } else {
+            self.expect_keyword("ON")?;
+            Some(self.parse_expr()?)
+        };
+        Ok(Join { kind, table, on })
     }
 
     fn parse_update(&mut self) -> Result<Statement, ParseError> {
@@ -858,6 +1013,93 @@ mod tests {
             parse_sql("CREATE TABLE t (id INTEGER); CREATE INDEX i ON t (id);").unwrap();
         assert_eq!(statements.len(), 2);
         assert!(parse_sql("").unwrap().is_empty());
+    }
+
+    #[test]
+    fn select_star_with_where_order_and_limit() {
+        let statement = parse_statement(
+            "SELECT * FROM users WHERE age >= 18 ORDER BY name DESC LIMIT 10 OFFSET 5",
+        )
+        .unwrap();
+        let Statement::Select(select) = statement else {
+            panic!("expected a SELECT statement");
+        };
+        assert!(!select.distinct);
+        assert_eq!(select.items, vec![SelectItem::Star]);
+        assert_eq!(select.from.as_ref().unwrap().name, "users");
+        assert!(select.joins.is_empty());
+        assert!(select.where_clause.is_some());
+        assert!(select.group_by.is_empty());
+        assert!(select.having.is_none());
+        assert_eq!(select.order_by.len(), 1);
+        assert!(select.order_by[0].descending);
+        assert_eq!(select.limit, Some(Expr::Literal(Literal::Integer(10))));
+        assert_eq!(select.offset, Some(Expr::Literal(Literal::Integer(5))));
+    }
+
+    #[test]
+    fn select_distinct_columns_aliases_and_join() {
+        let statement = parse_statement(
+            "SELECT DISTINCT u.id AS user_id, count(*) AS n FROM users u \
+             LEFT JOIN orders o ON o.user_id = u.id GROUP BY u.id HAVING count(*) > 1",
+        )
+        .unwrap();
+        let Statement::Select(select) = statement else {
+            panic!("expected a SELECT statement");
+        };
+        assert!(select.distinct);
+        assert_eq!(select.items.len(), 2);
+        assert_eq!(
+            select.items[0],
+            SelectItem::Expr {
+                expr: Expr::Column {
+                    table: Some("u".to_string()),
+                    name: "id".to_string(),
+                },
+                alias: Some("user_id".to_string()),
+            }
+        );
+        assert_eq!(select.from.as_ref().unwrap().alias.as_deref(), Some("u"));
+        assert_eq!(select.joins.len(), 1);
+        assert_eq!(select.joins[0].kind, JoinKind::Left);
+        assert_eq!(select.joins[0].table.name, "orders");
+        assert!(select.joins[0].on.is_some());
+        assert_eq!(select.group_by.len(), 1);
+        assert!(select.having.is_some());
+    }
+
+    #[test]
+    fn select_table_star_inner_and_cross_join() {
+        let statement = parse_statement(
+            "SELECT u.*, name FROM users u INNER JOIN roles r ON r.id = u.role_id CROSS JOIN flags",
+        )
+        .unwrap();
+        let Statement::Select(select) = statement else {
+            panic!("expected a SELECT statement");
+        };
+        assert_eq!(select.items[0], SelectItem::TableStar("u".to_string()));
+        assert_eq!(select.joins.len(), 2);
+        assert_eq!(select.joins[0].kind, JoinKind::Inner);
+        assert!(select.joins[0].on.is_some());
+        assert_eq!(select.joins[1].kind, JoinKind::Cross);
+        assert!(select.joins[1].on.is_none());
+    }
+
+    #[test]
+    fn select_without_from_and_offset_without_limit() {
+        let statement = parse_statement("SELECT 1 + 2").unwrap();
+        let Statement::Select(select) = statement else {
+            panic!("expected a SELECT statement");
+        };
+        assert!(select.from.is_none());
+        assert!(select.limit.is_none());
+
+        let statement = parse_statement("SELECT a FROM t OFFSET 3").unwrap();
+        let Statement::Select(select) = statement else {
+            panic!("expected a SELECT statement");
+        };
+        assert!(select.limit.is_none());
+        assert_eq!(select.offset, Some(Expr::Literal(Literal::Integer(3))));
     }
 
     #[test]
