@@ -104,7 +104,10 @@ impl Expr {
 
     /// A plain column reference with no table qualifier.
     pub fn column(name: &str) -> Expr {
-        Expr::Column { table: None, name: name.to_string() }
+        Expr::Column {
+            table: None,
+            name: name.to_string(),
+        }
     }
 }
 
@@ -267,10 +270,15 @@ mod tests {
 
     #[test]
     fn table_ref_uses_alias_when_present() {
-        let plain = TableRef { name: "users".to_string(), alias: None };
+        let plain = TableRef {
+            name: "users".to_string(),
+            alias: None,
+        };
         assert_eq!(plain.effective_name(), "users");
-        let aliased =
-            TableRef { name: "users".to_string(), alias: Some("u".to_string()) };
+        let aliased = TableRef {
+            name: "users".to_string(),
+            alias: Some("u".to_string()),
+        };
         assert_eq!(aliased.effective_name(), "u");
     }
 
@@ -283,8 +291,17 @@ mod tests {
                 left: Box::new(Expr::column("age")),
                 right: Box::new(Expr::Literal(Literal::Integer(18))),
             }),
-            right: Box::new(Expr::IsNull { expr: Box::new(Expr::column("name")), negated: true }),
+            right: Box::new(Expr::IsNull {
+                expr: Box::new(Expr::column("name")),
+                negated: true,
+            }),
         };
-        assert!(matches!(expr, Expr::Binary { op: BinaryOp::And, .. }));
+        assert!(matches!(
+            expr,
+            Expr::Binary {
+                op: BinaryOp::And,
+                ..
+            }
+        ));
     }
 }

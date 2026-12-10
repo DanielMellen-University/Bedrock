@@ -9,7 +9,7 @@ use std::fmt;
 use crate::ast::{
     BinaryOp, ColumnDef, CreateIndex, CreateTable, DataType, Expr, Literal, Statement, UnaryOp,
 };
-use crate::lexer::{Token, TokenKind, lex, LexError};
+use crate::lexer::{LexError, Token, TokenKind, lex};
 
 /// Parse one SQL statement from text, e.g. `SELECT * FROM users`.
 pub fn parse_statement(input: &str) -> Result<Statement, ParseError> {
@@ -48,7 +48,11 @@ pub struct ParseError {
 
 impl fmt::Display for ParseError {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        write!(f, "{} at line {}, column {}", self.message, self.line, self.column)
+        write!(
+            f,
+            "{} at line {}, column {}",
+            self.message, self.line, self.column
+        )
     }
 }
 
@@ -56,7 +60,11 @@ impl std::error::Error for ParseError {}
 
 impl From<LexError> for ParseError {
     fn from(err: LexError) -> ParseError {
-        ParseError { message: err.message, line: err.line, column: err.column }
+        ParseError {
+            message: err.message,
+            line: err.line,
+            column: err.column,
+        }
     }
 }
 
@@ -83,7 +91,9 @@ impl Parser {
     }
 
     fn peek(&self) -> &Token {
-        self.tokens.get(self.pos).unwrap_or_else(|| self.tokens.last().unwrap())
+        self.tokens
+            .get(self.pos)
+            .unwrap_or_else(|| self.tokens.last().unwrap())
     }
 
     fn peek_kind(&self) -> &TokenKind {
@@ -127,7 +137,10 @@ impl Parser {
         if self.peek_kind() == kind {
             Ok(self.next())
         } else {
-            self.error(&format!("expected {kind:?}, found {}", self.describe_peek()))
+            self.error(&format!(
+                "expected {kind:?}, found {}",
+                self.describe_peek()
+            ))
         }
     }
 
@@ -145,7 +158,10 @@ impl Parser {
         if self.peek().is_ident() {
             Ok(self.next().text)
         } else {
-            self.error(&format!("expected an identifier, found {}", self.describe_peek()))
+            self.error(&format!(
+                "expected an identifier, found {}",
+                self.describe_peek()
+            ))
         }
     }
 
@@ -162,7 +178,11 @@ impl Parser {
 
     fn error<T>(&self, message: &str) -> Result<T, ParseError> {
         let token = self.peek();
-        Err(ParseError { message: message.to_string(), line: token.line, column: token.column })
+        Err(ParseError {
+            message: message.to_string(),
+            line: token.line,
+            column: token.column,
+        })
     }
 
     /// Parse an expression, the entry point for expression parsing.
@@ -174,7 +194,11 @@ impl Parser {
         let mut left = self.parse_and()?;
         while self.eat_keyword("OR") {
             let right = self.parse_and()?;
-            left = Expr::Binary { op: BinaryOp::Or, left: Box::new(left), right: Box::new(right) };
+            left = Expr::Binary {
+                op: BinaryOp::Or,
+                left: Box::new(left),
+                right: Box::new(right),
+            };
         }
         Ok(left)
     }
@@ -183,8 +207,11 @@ impl Parser {
         let mut left = self.parse_not()?;
         while self.eat_keyword("AND") {
             let right = self.parse_not()?;
-            left =
-                Expr::Binary { op: BinaryOp::And, left: Box::new(left), right: Box::new(right) };
+            left = Expr::Binary {
+                op: BinaryOp::And,
+                left: Box::new(left),
+                right: Box::new(right),
+            };
         }
         Ok(left)
     }
@@ -192,7 +219,10 @@ impl Parser {
     fn parse_not(&mut self) -> Result<Expr, ParseError> {
         if self.eat_keyword("NOT") {
             let expr = self.parse_not()?;
-            Ok(Expr::Unary { op: UnaryOp::Not, expr: Box::new(expr) })
+            Ok(Expr::Unary {
+                op: UnaryOp::Not,
+                expr: Box::new(expr),
+            })
         } else {
             self.parse_comparison()
         }
@@ -213,14 +243,21 @@ impl Parser {
             if let Some(op) = op {
                 self.next();
                 let right = self.parse_additive()?;
-                left = Expr::Binary { op, left: Box::new(left), right: Box::new(right) };
+                left = Expr::Binary {
+                    op,
+                    left: Box::new(left),
+                    right: Box::new(right),
+                };
                 continue;
             }
             if self.at_keyword("IS") {
                 self.next();
                 let negated = self.eat_keyword("NOT");
                 self.expect_keyword("NULL")?;
-                left = Expr::IsNull { expr: Box::new(left), negated };
+                left = Expr::IsNull {
+                    expr: Box::new(left),
+                    negated,
+                };
                 continue;
             }
             let negated = self.eat_keyword("NOT");
@@ -237,13 +274,21 @@ impl Parser {
                     }
                 }
                 self.expect_kind(&TokenKind::RParen)?;
-                left = Expr::InList { expr: Box::new(left), values, negated };
+                left = Expr::InList {
+                    expr: Box::new(left),
+                    values,
+                    negated,
+                };
                 continue;
             }
             if self.at_keyword("LIKE") {
                 self.next();
                 let pattern = self.parse_additive()?;
-                left = Expr::Like { expr: Box::new(left), pattern: Box::new(pattern), negated };
+                left = Expr::Like {
+                    expr: Box::new(left),
+                    pattern: Box::new(pattern),
+                    negated,
+                };
                 continue;
             }
             if self.at_keyword("BETWEEN") {
@@ -287,7 +332,11 @@ impl Parser {
             };
             self.next();
             let right = self.parse_multiplicative()?;
-            left = Expr::Binary { op, left: Box::new(left), right: Box::new(right) };
+            left = Expr::Binary {
+                op,
+                left: Box::new(left),
+                right: Box::new(right),
+            };
         }
         Ok(left)
     }
@@ -303,7 +352,11 @@ impl Parser {
             };
             self.next();
             let right = self.parse_unary()?;
-            left = Expr::Binary { op, left: Box::new(left), right: Box::new(right) };
+            left = Expr::Binary {
+                op,
+                left: Box::new(left),
+                right: Box::new(right),
+            };
         }
         Ok(left)
     }
@@ -313,12 +366,18 @@ impl Parser {
             TokenKind::Minus => {
                 self.next();
                 let expr = self.parse_unary()?;
-                Ok(Expr::Unary { op: UnaryOp::Neg, expr: Box::new(expr) })
+                Ok(Expr::Unary {
+                    op: UnaryOp::Neg,
+                    expr: Box::new(expr),
+                })
             }
             TokenKind::Plus => {
                 self.next();
                 let expr = self.parse_unary()?;
-                Ok(Expr::Unary { op: UnaryOp::Pos, expr: Box::new(expr) })
+                Ok(Expr::Unary {
+                    op: UnaryOp::Pos,
+                    expr: Box::new(expr),
+                })
             }
             _ => self.parse_primary(),
         }
@@ -367,7 +426,10 @@ impl Parser {
                 } else if self.peek_kind() == &TokenKind::Dot {
                     self.next();
                     let column = self.expect_ident()?;
-                    Ok(Expr::Column { table: Some(name), name: column })
+                    Ok(Expr::Column {
+                        table: Some(name),
+                        name: column,
+                    })
                 } else {
                     Ok(Expr::Column { table: None, name })
                 }
@@ -387,7 +449,10 @@ impl Parser {
                 }
                 _ => self.error(&format!("expected an expression, found '{}'", token.text)),
             },
-            _ => self.error(&format!("expected an expression, found {}", self.describe_peek())),
+            _ => self.error(&format!(
+                "expected an expression, found {}",
+                self.describe_peek()
+            )),
         }
     }
 
@@ -407,7 +472,12 @@ impl Parser {
             }
         }
         self.expect_kind(&TokenKind::RParen)?;
-        Ok(Expr::Function { name, args, distinct, star })
+        Ok(Expr::Function {
+            name,
+            args,
+            distinct,
+            star,
+        })
     }
 
     /// Parse one statement starting at the current token.
@@ -499,7 +569,13 @@ impl Parser {
             }
         }
         self.expect_kind(&TokenKind::RParen)?;
-        Ok(CreateTable { name, if_not_exists, columns, primary_key, unique_keys })
+        Ok(CreateTable {
+            name,
+            if_not_exists,
+            columns,
+            primary_key,
+            unique_keys,
+        })
     }
 
     fn parse_ident_list(&mut self) -> Result<Vec<String>, ParseError> {
@@ -580,7 +656,13 @@ impl Parser {
             }
         }
         self.expect_kind(&TokenKind::RParen)?;
-        Ok(CreateIndex { unique, name, if_not_exists, table, columns })
+        Ok(CreateIndex {
+            unique,
+            name,
+            if_not_exists,
+            table,
+            columns,
+        })
     }
 
     fn parse_insert(&mut self) -> Result<Statement, ParseError> {
@@ -646,23 +728,44 @@ mod tests {
     fn precedence_and_or() {
         // `AND` binds tighter than `OR`.
         let expr = parse_expression("a OR b AND c").unwrap();
-        assert!(matches!(expr, Expr::Binary { op: BinaryOp::Or, .. }));
+        assert!(matches!(
+            expr,
+            Expr::Binary {
+                op: BinaryOp::Or,
+                ..
+            }
+        ));
         if let Expr::Binary { right, .. } = expr {
-            assert!(matches!(*right, Expr::Binary { op: BinaryOp::And, .. }));
+            assert!(matches!(
+                *right,
+                Expr::Binary {
+                    op: BinaryOp::And,
+                    ..
+                }
+            ));
         }
     }
 
     #[test]
     fn not_applies_to_a_comparison() {
         let expr = parse_expression("NOT a = b").unwrap();
-        assert!(matches!(expr, Expr::Unary { op: UnaryOp::Not, .. }));
+        assert!(matches!(
+            expr,
+            Expr::Unary {
+                op: UnaryOp::Not,
+                ..
+            }
+        ));
     }
 
     #[test]
     fn comparison_chain_and_special_forms() {
         assert!(matches!(
             parse_expression("age >= 18").unwrap(),
-            Expr::Binary { op: BinaryOp::GtEq, .. }
+            Expr::Binary {
+                op: BinaryOp::GtEq,
+                ..
+            }
         ));
         assert!(matches!(
             parse_expression("name IS NOT NULL").unwrap(),
@@ -685,11 +788,20 @@ mod tests {
     #[test]
     fn functions_and_placeholders() {
         let expr = parse_expression("count(*) + sum(distinct score)").unwrap();
-        assert!(matches!(expr, Expr::Binary { op: BinaryOp::Add, .. }));
+        assert!(matches!(
+            expr,
+            Expr::Binary {
+                op: BinaryOp::Add,
+                ..
+            }
+        ));
         assert_eq!(parse_expression("?").unwrap(), Expr::Placeholder);
         assert_eq!(
             parse_expression("u.id").unwrap(),
-            Expr::Column { table: Some("u".to_string()), name: "id".to_string() }
+            Expr::Column {
+                table: Some("u".to_string()),
+                name: "id".to_string()
+            }
         );
     }
 
@@ -720,7 +832,10 @@ mod tests {
         assert_eq!(table.columns.len(), 4);
         assert!(table.columns[0].primary_key);
         assert!(table.columns[1].not_null);
-        assert_eq!(table.columns[2].default, Some(Expr::Literal(Literal::Real(0.0))));
+        assert_eq!(
+            table.columns[2].default,
+            Some(Expr::Literal(Literal::Real(0.0)))
+        );
         assert!(table.columns[3].unique);
         assert_eq!(table.primary_key, vec!["id"]);
         assert_eq!(table.unique_keys, vec![vec!["name".to_string()]]);
@@ -728,8 +843,7 @@ mod tests {
 
     #[test]
     fn create_index_parses() {
-        let statement =
-            parse_statement("CREATE UNIQUE INDEX idx_name ON users (name)").unwrap();
+        let statement = parse_statement("CREATE UNIQUE INDEX idx_name ON users (name)").unwrap();
         let Statement::CreateIndex(index) = statement else {
             panic!("expected a CREATE INDEX statement");
         };
@@ -740,10 +854,8 @@ mod tests {
 
     #[test]
     fn parse_sql_splits_statements() {
-        let statements = parse_sql(
-            "CREATE TABLE t (id INTEGER); CREATE INDEX i ON t (id);",
-        )
-        .unwrap();
+        let statements =
+            parse_sql("CREATE TABLE t (id INTEGER); CREATE INDEX i ON t (id);").unwrap();
         assert_eq!(statements.len(), 2);
         assert!(parse_sql("").unwrap().is_empty());
     }

@@ -70,7 +70,11 @@ pub struct LexError {
 
 impl fmt::Display for LexError {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        write!(f, "{} at line {}, column {}", self.message, self.line, self.column)
+        write!(
+            f,
+            "{} at line {}, column {}",
+            self.message, self.line, self.column
+        )
     }
 }
 
@@ -149,7 +153,12 @@ const KEYWORDS: &[&str] = &[
 /// [`TokenKind::Eof`] token.
 pub fn lex(input: &str) -> Result<Vec<Token>, LexError> {
     let chars: Vec<char> = input.chars().collect();
-    let mut lexer = Lexer { chars: &chars, pos: 0, line: 1, column: 1 };
+    let mut lexer = Lexer {
+        chars: &chars,
+        pos: 0,
+        line: 1,
+        column: 1,
+    };
     let mut tokens = Vec::new();
     loop {
         let token = lexer.next_token()?;
@@ -191,11 +200,20 @@ impl<'a> Lexer<'a> {
     }
 
     fn error<T>(&self, message: &str) -> Result<T, LexError> {
-        Err(LexError { message: message.to_string(), line: self.line, column: self.column })
+        Err(LexError {
+            message: message.to_string(),
+            line: self.line,
+            column: self.column,
+        })
     }
 
     fn token(&self, kind: TokenKind, text: String, line: usize, column: usize) -> Token {
-        Token { kind, text, line, column }
+        Token {
+            kind,
+            text,
+            line,
+            column,
+        }
     }
 
     fn next_token(&mut self) -> Result<Token, LexError> {
@@ -416,7 +434,11 @@ impl<'a> Lexer<'a> {
                 }
             }
         }
-        let kind = if is_real { TokenKind::Real } else { TokenKind::Integer };
+        let kind = if is_real {
+            TokenKind::Real
+        } else {
+            TokenKind::Integer
+        };
         Ok(self.token(kind, text, line, column))
     }
 
@@ -476,7 +498,7 @@ impl<'a> Lexer<'a> {
                 }
             }
         }
-        if text.len() % 2 != 0 {
+        if !text.len().is_multiple_of(2) {
             return Err(LexError {
                 message: "blob literal must have an even number of hex digits".to_string(),
                 line,
@@ -563,15 +585,19 @@ mod tests {
         assert_eq!(tokens[1].text, "my col");
         assert_eq!(tokens[3].text, "other");
         assert_eq!(tokens[5].text, "third");
-        assert!(tokens.iter().all(|t| t.kind != TokenKind::Keyword("SELECT".to_string())
-            || t.text == "select"));
+        assert!(
+            tokens
+                .iter()
+                .all(|t| t.kind != TokenKind::Keyword("SELECT".to_string()) || t.text == "select")
+        );
     }
 
     #[test]
     fn comments_are_skipped() {
         let tokens = lex("select -- a comment\n1 /* block */ + 2").unwrap();
         assert_eq!(tokens[1].kind, TokenKind::Integer);
-        assert_eq!(tokens[3].kind, TokenKind::Plus);
+        assert_eq!(tokens[2].kind, TokenKind::Plus);
+        assert_eq!(tokens[3].kind, TokenKind::Integer);
     }
 
     #[test]
