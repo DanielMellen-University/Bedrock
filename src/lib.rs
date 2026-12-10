@@ -3,6 +3,13 @@
 //! The crate is a skeleton for now. See `DESIGN.md`, `ROADMAP.md` and
 //! `BACKLOG.md` for the plan.
 
+pub mod ast;
+pub mod lexer;
+pub mod parser;
+
+pub use ast::Statement;
+pub use parser::{ParseError, parse_expression, parse_sql, parse_statement};
+
 /// Returns the crate version from `Cargo.toml`.
 pub fn version() -> &'static str {
     env!("CARGO_PKG_VERSION")
