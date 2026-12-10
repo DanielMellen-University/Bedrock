@@ -7,8 +7,8 @@
 use std::fmt;
 
 use crate::ast::{
-    BinaryOp, ColumnDef, CreateIndex, CreateTable, DataType, Expr, Insert, Join, JoinKind, Literal,
-    OrderBy, Select, SelectItem, Statement, TableRef, UnaryOp,
+    BinaryOp, ColumnDef, CreateIndex, CreateTable, DataType, Delete, Expr, Insert, Join, JoinKind,
+    Literal, OrderBy, Select, SelectItem, Statement, TableRef, UnaryOp, Update,
 };
 use crate::lexer::{LexError, Token, TokenKind, lex};
 
@@ -885,15 +885,72 @@ impl Parser {
     }
 
     fn parse_update(&mut self) -> Result<Statement, ParseError> {
-        self.error("UPDATE is not parsed yet")
+        self.expect_keyword("UPDATE")?;
+        let table = self.expect_ident()?;
+        self.expect_keyword("SET")?;
+        let mut assignments = Vec::new();
+        loop {
+            let column = self.expect_ident()?;
+            self.expect_kind(&TokenKind::Eq)?;
+            let value = self.parse_expr()?;
+            assignments.push((column, value));
+            if !self.eat_kind(&TokenKind::Comma) {
+                break;
+            }
+        }
+        let where_clause = if self.eat_keyword("WHERE") {
+            Some(self.parse_expr()?)
+        } else {
+            None
+        };
+        Ok(Statement::Update(Update {
+            table,
+            assignments,
+            where_clause,
+        }))
     }
 
     fn parse_delete(&mut self) -> Result<Statement, ParseError> {
-        self.error("DELETE is not parsed yet")
+        self.expect_keyword("DELETE")?;
+        self.expect_keyword("FROM")?;
+        let table = self.expect_ident()?;
+        let where_clause = if self.eat_keyword("WHERE") {
+            Some(self.parse_expr()?)
+        } else {
+            None
+        };
+        Ok(Statement::Delete(Delete {
+            table,
+            where_clause,
+        }))
     }
 
     fn parse_drop(&mut self) -> Result<Statement, ParseError> {
-        self.error("DROP is not parsed yet")
+        self.expect_keyword("DROP")?;
+        if self.eat_keyword("TABLE") {
+            let if_exists = self.parse_if_exists()?;
+            let name = self.expect_ident()?;
+            Ok(Statement::DropTable { name, if_exists })
+        } else if self.eat_keyword("INDEX") {
+            let if_exists = self.parse_if_exists()?;
+            let name = self.expect_ident()?;
+            Ok(Statement::DropIndex { name, if_exists })
+        } else {
+            self.error(&format!(
+                "expected TABLE or INDEX after DROP, found {}",
+                self.describe_peek()
+            ))
+        }
+    }
+
+    /// An optional `IF EXISTS` after `DROP TABLE` or `DROP INDEX`.
+    fn parse_if_exists(&mut self) -> Result<bool, ParseError> {
+        if self.eat_keyword("IF") {
+            self.expect_keyword("EXISTS")?;
+            Ok(true)
+        } else {
+            Ok(false)
+        }
     }
 }
 
@@ -1202,6 +1259,89 @@ mod tests {
         };
         assert!(insert.rows.is_empty());
         assert!(insert.select.is_none());
+    }
+
+    #[test]
+    fn update_sets_columns_with_where() {
+        let statement =
+            parse_statement("UPDATE users SET name = 'ada', score = score + 1 WHERE id = 7")
+                .unwrap();
+        let Statement::Update(update) = statement else {
+            panic!("expected an UPDATE statement");
+        };
+        assert_eq!(update.table, "users");
+        assert_eq!(update.assignments.len(), 2);
+        assert_eq!(update.assignments[0].0, "name");
+        assert_eq!(
+            update.assignments[0].1,
+            Expr::Literal(Literal::Text("ada".to_string()))
+        );
+        assert_eq!(update.assignments[1].0, "score");
+        assert!(update.where_clause.is_some());
+
+        let statement = parse_statement("UPDATE users SET active = 0").unwrap();
+        let Statement::Update(update) = statement else {
+            panic!("expected an UPDATE statement");
+        };
+        assert!(update.where_clause.is_none());
+    }
+
+    #[test]
+    fn delete_with_and_without_where() {
+        let statement = parse_statement("DELETE FROM users WHERE id = 3").unwrap();
+        let Statement::Delete(delete) = statement else {
+            panic!("expected a DELETE statement");
+        };
+        assert_eq!(delete.table, "users");
+        assert!(delete.where_clause.is_some());
+
+        let statement = parse_statement("DELETE FROM users").unwrap();
+        let Statement::Delete(delete) = statement else {
+            panic!("expected a DELETE statement");
+        };
+        assert!(delete.where_clause.is_none());
+    }
+
+    #[test]
+    fn drop_table_and_index() {
+        let statement = parse_statement("DROP TABLE IF EXISTS users").unwrap();
+        assert!(matches!(
+            statement,
+            Statement::DropTable {
+                if_exists: true,
+                ..
+            }
+        ));
+        let statement = parse_statement("DROP INDEX idx_name").unwrap();
+        assert!(matches!(
+            statement,
+            Statement::DropIndex {
+                if_exists: false,
+                ..
+            }
+        ));
+    }
+
+    #[test]
+    fn bad_statements_report_line_and_column() {
+        let err = parse_statement("SELECT * FROM users WHERE").unwrap_err();
+        assert_eq!((err.line, err.column), (1, 26));
+        assert!(err.message.contains("expected an expression"));
+
+        let err = parse_statement("SELECT a\nFROM t\nWHERE x =").unwrap_err();
+        assert_eq!((err.line, err.column), (3, 10));
+
+        let err = parse_statement("SELECT * FROM").unwrap_err();
+        assert_eq!((err.line, err.column), (1, 14));
+
+        let err = parse_statement("INSERT INTO t VALUES (1, 2").unwrap_err();
+        assert_eq!((err.line, err.column), (1, 27));
+
+        let err = parse_statement("DROP TABLE").unwrap_err();
+        assert_eq!((err.line, err.column), (1, 11));
+
+        assert!(parse_statement("WIBBLE").is_err());
+        assert!(parse_sql("SELECT 1; DROP TABLE;").is_err());
     }
 
     #[test]
