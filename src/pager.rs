@@ -12,6 +12,7 @@ const VERSION: u32 = 1;
 
 pub struct Pager {
     file: File,
+    page_count: u64,
 }
 
 impl Pager {
@@ -27,7 +28,10 @@ impl Pager {
         header[8..12].copy_from_slice(&VERSION.to_le_bytes());
         header[12..16].copy_from_slice(&(PAGE_SIZE as u32).to_le_bytes());
         file.write_all(&header)?;
-        Ok(Self { file })
+        Ok(Self {
+            file,
+            page_count: 0,
+        })
     }
 
     /// Open an existing database file without creating or changing it.
@@ -60,7 +64,15 @@ impl Pager {
                 "unsupported database page size",
             ));
         }
-        Ok(Self { file })
+        Ok(Self {
+            file,
+            page_count: len / PAGE_SIZE as u64 - 1,
+        })
+    }
+
+    /// Number of data pages; the file header does not have a page number.
+    pub fn page_count(&self) -> u64 {
+        self.page_count
     }
 
     /// Write pending file data and metadata to durable storage.
@@ -116,7 +128,10 @@ mod tests {
         );
         assert!(!path.exists());
         drop(Pager::create(&path).unwrap());
-        Pager::open(&path).unwrap();
+        assert_eq!(Pager::open(&path).unwrap().page_count(), 0);
+        let file = OpenOptions::new().write(true).open(&path).unwrap();
+        file.set_len((PAGE_SIZE * 4) as u64).unwrap();
+        assert_eq!(Pager::open(&path).unwrap().page_count(), 3);
     }
 
     #[test]
