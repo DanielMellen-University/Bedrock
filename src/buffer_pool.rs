@@ -36,6 +36,13 @@ impl BufferPool {
 
     fn load(&mut self, number: u64) -> io::Result<()> {
         if self.pages.contains_key(&number) {
+            let old = self
+                .order
+                .iter()
+                .position(|entry| *entry == number)
+                .expect("cached page has an order entry");
+            self.order.remove(old);
+            self.order.push_back(number);
             return Ok(());
         }
         let mut page = Box::new([0; PAGE_SIZE]);
@@ -100,6 +107,19 @@ mod tests {
         fn drop(&mut self) {
             let _ = fs::remove_dir_all(&self.dir);
         }
+    }
+
+    #[test]
+    fn a_cache_hit_refreshes_eviction_order() {
+        let fixture = Fixture::new();
+        let mut pool = fixture.pool(2);
+        pool.read_page(0).unwrap();
+        pool.read_page(1).unwrap();
+        pool.read_page(0).unwrap();
+        pool.read_page(2).unwrap();
+        assert!(pool.pages.contains_key(&0));
+        assert!(!pool.pages.contains_key(&1));
+        assert!(pool.pages.contains_key(&2));
     }
 
     #[test]
