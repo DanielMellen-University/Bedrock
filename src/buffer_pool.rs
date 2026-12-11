@@ -175,6 +175,27 @@ mod tests {
     }
 
     #[test]
+    fn flush_persists_both_evicted_and_resident_dirty_pages() {
+        let fixture = Fixture::new();
+        let a = std::array::from_fn(|i| (i as u8).wrapping_mul(23));
+        let b = std::array::from_fn(|i| ((i / 16) as u8) ^ 0x9a);
+        {
+            let mut pool = fixture.pool(1);
+            *pool.edit_page(2).unwrap() = a;
+            *pool.edit_page(0).unwrap() = b; // evicts page 2
+            pool.flush().unwrap(); // writes page 0 and syncs both writes
+        }
+        let mut file = Pager::open(&fixture.path).unwrap();
+        let mut bytes = [0; PAGE_SIZE];
+        file.read_page(2, &mut bytes).unwrap();
+        assert_eq!(bytes, a);
+        file.read_page(0, &mut bytes).unwrap();
+        assert_eq!(bytes, b);
+        file.read_page(1, &mut bytes).unwrap();
+        assert_eq!(bytes, [2; PAGE_SIZE]);
+    }
+
+    #[test]
     fn invalid_page_does_not_evict_or_write_a_dirty_frame() {
         let fixture = Fixture::new();
         let mut pool = fixture.pool(1);
