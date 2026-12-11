@@ -2,7 +2,7 @@
 
 use std::{
     fs::{File, OpenOptions},
-    io::{self, Write},
+    io::{self, Read, Write},
     path::Path,
 };
 
@@ -27,6 +27,39 @@ impl Pager {
         header[8..12].copy_from_slice(&VERSION.to_le_bytes());
         header[12..16].copy_from_slice(&(PAGE_SIZE as u32).to_le_bytes());
         file.write_all(&header)?;
+        Ok(Self { file })
+    }
+
+    /// Open an existing database file without creating or changing it.
+    pub fn open(path: impl AsRef<Path>) -> io::Result<Self> {
+        let mut file = OpenOptions::new().read(true).write(true).open(path)?;
+        let len = file.metadata()?.len();
+        if len < PAGE_SIZE as u64 || !len.is_multiple_of(PAGE_SIZE as u64) {
+            return Err(io::Error::new(
+                io::ErrorKind::InvalidData,
+                "invalid database file length",
+            ));
+        }
+        let mut header = [0; PAGE_SIZE];
+        file.read_exact(&mut header)?;
+        if &header[..8] != MAGIC {
+            return Err(io::Error::new(
+                io::ErrorKind::InvalidData,
+                "invalid database magic",
+            ));
+        }
+        if header[8..12] != VERSION.to_le_bytes() {
+            return Err(io::Error::new(
+                io::ErrorKind::InvalidData,
+                "unsupported database version",
+            ));
+        }
+        if header[12..16] != (PAGE_SIZE as u32).to_le_bytes() {
+            return Err(io::Error::new(
+                io::ErrorKind::InvalidData,
+                "unsupported database page size",
+            ));
+        }
         Ok(Self { file })
     }
 
@@ -71,6 +104,19 @@ mod tests {
         fn drop(&mut self) {
             let _ = fs::remove_dir_all(&self.0);
         }
+    }
+
+    #[test]
+    fn open_accepts_an_existing_header_but_does_not_create_a_file() {
+        let temp = TempDir::new();
+        let path = temp.db();
+        assert_eq!(
+            Pager::open(&path).err().unwrap().kind(),
+            io::ErrorKind::NotFound
+        );
+        assert!(!path.exists());
+        drop(Pager::create(&path).unwrap());
+        Pager::open(&path).unwrap();
     }
 
     #[test]
