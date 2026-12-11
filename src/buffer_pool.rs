@@ -1,0 +1,114 @@
+//! Bounded cache for Bedrock data pages.
+
+use std::{
+    collections::{BTreeMap, VecDeque},
+    io,
+    num::NonZeroUsize,
+};
+
+use crate::pager::{PAGE_SIZE, Pager};
+
+pub type Page = [u8; PAGE_SIZE];
+
+pub struct BufferPool {
+    pager: Pager,
+    capacity: NonZeroUsize,
+    pages: BTreeMap<u64, Box<Page>>,
+    order: VecDeque<u64>,
+}
+
+impl BufferPool {
+    /// Take exclusive ownership of a pager and select a nonzero cache capacity.
+    pub fn new(pager: Pager, capacity: NonZeroUsize) -> Self {
+        Self {
+            pager,
+            capacity,
+            pages: BTreeMap::new(),
+            order: VecDeque::new(),
+        }
+    }
+
+    /// Read a data page, loading the bytes from the pager only on a cache miss.
+    pub fn read_page(&mut self, number: u64) -> io::Result<&Page> {
+        self.load(number)?;
+        Ok(&self.pages[&number])
+    }
+
+    fn load(&mut self, number: u64) -> io::Result<()> {
+        if self.pages.contains_key(&number) {
+            return Ok(());
+        }
+        let mut page = Box::new([0; PAGE_SIZE]);
+        self.pager.read_page(number, &mut page)?;
+        if self.pages.len() == self.capacity.get() {
+            let oldest = self
+                .order
+                .pop_front()
+                .expect("cached page has an order entry");
+            self.pages.remove(&oldest);
+        }
+        self.pages.insert(number, page);
+        self.order.push_back(number);
+        Ok(())
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::{
+        fs,
+        path::PathBuf,
+        sync::atomic::{AtomicUsize, Ordering},
+    };
+
+    struct Fixture {
+        dir: PathBuf,
+        path: PathBuf,
+    }
+
+    impl Fixture {
+        fn new() -> Self {
+            static NEXT: AtomicUsize = AtomicUsize::new(0);
+            loop {
+                let id = NEXT.fetch_add(1, Ordering::Relaxed);
+                let dir =
+                    std::env::temp_dir().join(format!("bedrock-cache-{}-{id}", std::process::id()));
+                match fs::create_dir(&dir) {
+                    Ok(()) => {
+                        return Self {
+                            path: dir.join("cache.db"),
+                            dir,
+                        };
+                    }
+                    Err(err) if err.kind() == io::ErrorKind::AlreadyExists => (),
+                    Err(err) => panic!("{err}"),
+                }
+            }
+        }
+
+        fn pool(&self, capacity: usize) -> BufferPool {
+            let mut pager = Pager::create(&self.path).unwrap();
+            for content in [1, 2, 3] {
+                pager.append_page(&[content; PAGE_SIZE]).unwrap();
+            }
+            BufferPool::new(pager, NonZeroUsize::new(capacity).unwrap())
+        }
+    }
+
+    impl Drop for Fixture {
+        fn drop(&mut self) {
+            let _ = fs::remove_dir_all(&self.dir);
+        }
+    }
+
+    #[test]
+    fn reads_bytes_and_respects_the_capacity() {
+        let fixture = Fixture::new();
+        let mut pool = fixture.pool(1);
+        assert_eq!(pool.read_page(0).unwrap(), &[1; PAGE_SIZE]);
+        assert_eq!(pool.read_page(1).unwrap(), &[2; PAGE_SIZE]);
+        assert_eq!(pool.pages.len(), 1);
+        assert!(!pool.pages.contains_key(&0));
+    }
+}
