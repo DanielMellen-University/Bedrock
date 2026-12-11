@@ -25,9 +25,21 @@ a little-endian `u32` page size, and reserved zero bytes. Data page zero
 follows the header. `append_page` allocates a page, `read_page` and
 `write_page` address existing pages, and `sync` flushes the underlying file.
 
-Use a single pager per file for now. There is no locking, cache, transaction
+Use a single pager per file for now. The pager itself does not cache. There is no locking, transaction
 atomicity, write-ahead log, or crash recovery yet. A failed write may leave
 partial data on disk. The pager does not execute SQL.
+
+## Buffer pool
+
+`bedrock::buffer_pool::BufferPool` takes ownership of a pager and a nonzero
+page capacity. Reads hit memory after the first load. Editing marks a
+page dirty; the least recently used page is evicted when capacity is
+reached, with write-back first if it was dirty. `append_page` writes through
+without occupying a frame or evicting any cached data.
+
+Call `flush()` to write dirty pages and sync the file before closing; dropping
+the pool does not flush. There is no WAL, crash recovery, or concurrency yet.
+Use only one pager or pool per file.
 
 ## License
 
