@@ -82,6 +82,18 @@ impl BufferPool {
         Ok(())
     }
 
+    /// Number of data pages allocated in the backing file.
+    pub fn page_count(&self) -> u64 {
+        self.pager.page_count()
+    }
+
+    /// Allocate a page and write its initial bytes without evicting a frame.
+    pub fn append_page(&mut self, page: &Page) -> io::Result<u64> {
+        let number = self.pager.append_page(page)?;
+        self.stats.disk_writes = self.stats.disk_writes.saturating_add(1);
+        Ok(number)
+    }
+
     fn load(&mut self, number: u64) -> io::Result<()> {
         if self.pages.contains_key(&number) {
             let old = self
@@ -160,6 +172,17 @@ mod tests {
         fn drop(&mut self) {
             let _ = fs::remove_dir_all(&self.dir);
         }
+    }
+
+    #[test]
+    fn append_assigns_a_new_page_without_evicting_cached_pages() {
+        let fixture = Fixture::new();
+        let mut pool = fixture.pool(1);
+        pool.read_page(0).unwrap();
+        assert_eq!(pool.append_page(&[19; PAGE_SIZE]).unwrap(), 3);
+        assert_eq!(pool.page_count(), 4);
+        assert!(pool.pages.contains_key(&0));
+        assert_eq!(pool.read_page(3).unwrap(), &[19; PAGE_SIZE]);
     }
 
     #[test]
