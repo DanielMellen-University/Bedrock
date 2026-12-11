@@ -10,11 +10,19 @@ use crate::pager::{PAGE_SIZE, Pager};
 
 pub type Page = [u8; PAGE_SIZE];
 
+/// Successfully observed cache hits and physical pager operations.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct CacheStats {
+    pub hits: u64,
+    pub disk_reads: u64,
+}
+
 pub struct BufferPool {
     pager: Pager,
     capacity: NonZeroUsize,
     pages: BTreeMap<u64, Box<Page>>,
     order: VecDeque<u64>,
+    stats: CacheStats,
 }
 
 impl BufferPool {
@@ -25,7 +33,13 @@ impl BufferPool {
             capacity,
             pages: BTreeMap::new(),
             order: VecDeque::new(),
+            stats: CacheStats::default(),
         }
+    }
+
+    /// Return counters since this pool was created.
+    pub fn stats(&self) -> CacheStats {
+        self.stats
     }
 
     /// Read a data page, loading the bytes from the pager only on a cache miss.
@@ -43,10 +57,12 @@ impl BufferPool {
                 .expect("cached page has an order entry");
             self.order.remove(old);
             self.order.push_back(number);
+            self.stats.hits = self.stats.hits.saturating_add(1);
             return Ok(());
         }
         let mut page = Box::new([0; PAGE_SIZE]);
         self.pager.read_page(number, &mut page)?;
+        self.stats.disk_reads = self.stats.disk_reads.saturating_add(1);
         if self.pages.len() == self.capacity.get() {
             let oldest = self
                 .order
@@ -107,6 +123,22 @@ mod tests {
         fn drop(&mut self) {
             let _ = fs::remove_dir_all(&self.dir);
         }
+    }
+
+    #[test]
+    fn repeated_reads_do_not_hit_the_pager() {
+        let fixture = Fixture::new();
+        let mut pool = fixture.pool(2);
+        for _ in 0..5 {
+            assert_eq!(pool.read_page(0).unwrap()[0], 1);
+        }
+        assert_eq!(
+            pool.stats(),
+            CacheStats {
+                hits: 4,
+                disk_reads: 1
+            }
+        );
     }
 
     #[test]
