@@ -82,6 +82,13 @@ impl Pager {
         self.file.read_exact(page)
     }
 
+    /// Overwrite an existing page without extending the file.
+    pub fn write_page(&mut self, number: u64, page: &[u8; PAGE_SIZE]) -> io::Result<()> {
+        let offset = self.existing_offset(number)?;
+        self.file.seek(SeekFrom::Start(offset))?;
+        self.file.write_all(page)
+    }
+
     fn existing_offset(&self, number: u64) -> io::Result<u64> {
         if number >= self.page_count {
             return Err(io::Error::new(
@@ -141,6 +148,24 @@ mod tests {
         fn drop(&mut self) {
             let _ = fs::remove_dir_all(&self.0);
         }
+    }
+
+    #[test]
+    fn overwrites_the_requested_page_without_touching_its_neighbor() {
+        let temp = TempDir::new();
+        let path = temp.db();
+        let mut pager = Pager::create(&path).unwrap();
+        pager.file.write_all(&[0x1a; PAGE_SIZE]).unwrap();
+        pager.file.write_all(&[0xcb; PAGE_SIZE]).unwrap();
+        drop(pager);
+        let mut pager = Pager::open(&path).unwrap();
+        pager.write_page(0, &[0xd8; PAGE_SIZE]).unwrap();
+        let mut page = [0; PAGE_SIZE];
+        pager.read_page(0, &mut page).unwrap();
+        assert_eq!(page, [0xd8; PAGE_SIZE]);
+        pager.read_page(1, &mut page).unwrap();
+        assert_eq!(page, [0xcb; PAGE_SIZE]);
+        assert_eq!(fs::metadata(path).unwrap().len(), (PAGE_SIZE * 3) as u64);
     }
 
     #[test]
