@@ -175,6 +175,20 @@ mod tests {
     }
 
     #[test]
+    fn invalid_page_does_not_evict_or_write_a_dirty_frame() {
+        let fixture = Fixture::new();
+        let mut pool = fixture.pool(1);
+        pool.edit_page(0).unwrap()[0] = 99;
+        assert_eq!(
+            pool.read_page(u64::MAX).unwrap_err().kind(),
+            io::ErrorKind::InvalidInput
+        );
+        assert_eq!(pool.stats().disk_writes, 0);
+        assert_eq!(pool.read_page(0).unwrap()[0], 99);
+        assert!(pool.pages[&0].dirty);
+    }
+
+    #[test]
     fn append_assigns_a_new_page_without_evicting_cached_pages() {
         let fixture = Fixture::new();
         let mut pool = fixture.pool(1);
