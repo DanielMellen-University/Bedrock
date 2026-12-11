@@ -89,6 +89,16 @@ impl Pager {
         self.file.write_all(page)
     }
 
+    /// Append one full page and return its zero-based page number.
+    pub fn append_page(&mut self, page: &[u8; PAGE_SIZE]) -> io::Result<u64> {
+        let number = self.page_count;
+        let offset = page_offset(number)?;
+        self.file.seek(SeekFrom::Start(offset))?;
+        self.file.write_all(page)?;
+        self.page_count += 1;
+        Ok(number)
+    }
+
     fn existing_offset(&self, number: u64) -> io::Result<u64> {
         if number >= self.page_count {
             return Err(io::Error::new(
@@ -148,6 +158,18 @@ mod tests {
         fn drop(&mut self) {
             let _ = fs::remove_dir_all(&self.0);
         }
+    }
+
+    #[test]
+    fn appends_sequential_pages_starting_at_zero() {
+        let temp = TempDir::new();
+        let mut pager = Pager::create(temp.db()).unwrap();
+        assert_eq!(pager.append_page(&[3; PAGE_SIZE]).unwrap(), 0);
+        assert_eq!(pager.append_page(&[7; PAGE_SIZE]).unwrap(), 1);
+        assert_eq!(pager.page_count(), 2);
+        let mut page = [0; PAGE_SIZE];
+        pager.read_page(1, &mut page).unwrap();
+        assert_eq!(page, [7; PAGE_SIZE]);
     }
 
     #[test]
