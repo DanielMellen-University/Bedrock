@@ -15,12 +15,18 @@ pub type Page = [u8; PAGE_SIZE];
 pub struct CacheStats {
     pub hits: u64,
     pub disk_reads: u64,
+    pub disk_writes: u64,
+}
+
+struct Frame {
+    page: Box<Page>,
+    dirty: bool,
 }
 
 pub struct BufferPool {
     pager: Pager,
     capacity: NonZeroUsize,
-    pages: BTreeMap<u64, Box<Page>>,
+    pages: BTreeMap<u64, Frame>,
     order: VecDeque<u64>,
     stats: CacheStats,
 }
@@ -45,7 +51,18 @@ impl BufferPool {
     /// Read a data page, loading the bytes from the pager only on a cache miss.
     pub fn read_page(&mut self, number: u64) -> io::Result<&Page> {
         self.load(number)?;
-        Ok(&self.pages[&number])
+        Ok(&self.pages[&number].page)
+    }
+
+    /// Borrow a page mutably and mark it dirty for write-back.
+    pub fn edit_page(&mut self, number: u64) -> io::Result<&mut Page> {
+        self.load(number)?;
+        let frame = self
+            .pages
+            .get_mut(&number)
+            .expect("requested page is cached");
+        frame.dirty = true;
+        Ok(&mut frame.page)
     }
 
     fn load(&mut self, number: u64) -> io::Result<()> {
@@ -64,13 +81,16 @@ impl BufferPool {
         self.pager.read_page(number, &mut page)?;
         self.stats.disk_reads = self.stats.disk_reads.saturating_add(1);
         if self.pages.len() == self.capacity.get() {
-            let oldest = self
-                .order
-                .pop_front()
-                .expect("cached page has an order entry");
+            let oldest = *self.order.front().expect("cached page has an order entry");
+            let victim = &self.pages[&oldest];
+            if victim.dirty {
+                self.pager.write_page(oldest, &victim.page)?;
+                self.stats.disk_writes = self.stats.disk_writes.saturating_add(1);
+            }
+            self.order.pop_front();
             self.pages.remove(&oldest);
         }
-        self.pages.insert(number, page);
+        self.pages.insert(number, Frame { page, dirty: false });
         self.order.push_back(number);
         Ok(())
     }
@@ -126,6 +146,17 @@ mod tests {
     }
 
     #[test]
+    fn dirty_victim_is_written_back_before_eviction() {
+        let fixture = Fixture::new();
+        let mut pool = fixture.pool(1);
+        pool.edit_page(0).unwrap()[0] = 95;
+        assert_eq!(pool.stats().disk_writes, 0);
+        pool.read_page(1).unwrap();
+        assert_eq!(pool.stats().disk_writes, 1);
+        assert_eq!(pool.read_page(0).unwrap()[0], 95);
+    }
+
+    #[test]
     fn repeated_reads_do_not_hit_the_pager() {
         let fixture = Fixture::new();
         let mut pool = fixture.pool(2);
@@ -136,7 +167,8 @@ mod tests {
             pool.stats(),
             CacheStats {
                 hits: 4,
-                disk_reads: 1
+                disk_reads: 1,
+                disk_writes: 0
             }
         );
     }
