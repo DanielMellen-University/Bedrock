@@ -2,7 +2,7 @@
 
 use std::{
     fs::{File, OpenOptions},
-    io::{self, Read, Write},
+    io::{self, Read, Seek, SeekFrom, Write},
     path::Path,
 };
 
@@ -75,10 +75,35 @@ impl Pager {
         self.page_count
     }
 
+    /// Read an existing page by its zero-based number.
+    pub fn read_page(&mut self, number: u64, page: &mut [u8; PAGE_SIZE]) -> io::Result<()> {
+        let offset = self.existing_offset(number)?;
+        self.file.seek(SeekFrom::Start(offset))?;
+        self.file.read_exact(page)
+    }
+
+    fn existing_offset(&self, number: u64) -> io::Result<u64> {
+        if number >= self.page_count {
+            return Err(io::Error::new(
+                io::ErrorKind::InvalidInput,
+                "page number is outside the database",
+            ));
+        }
+        page_offset(number)
+    }
+
     /// Write pending file data and metadata to durable storage.
     pub fn sync(&self) -> io::Result<()> {
         self.file.sync_all()
     }
+}
+
+fn page_offset(number: u64) -> io::Result<u64> {
+    number
+        .checked_add(2)
+        .and_then(|end_page| end_page.checked_mul(PAGE_SIZE as u64))
+        .map(|end| end - PAGE_SIZE as u64)
+        .ok_or_else(|| io::Error::new(io::ErrorKind::InvalidInput, "page offset overflows"))
 }
 
 #[cfg(test)]
@@ -116,6 +141,22 @@ mod tests {
         fn drop(&mut self) {
             let _ = fs::remove_dir_all(&self.0);
         }
+    }
+
+    #[test]
+    fn reads_numbered_data_pages_after_the_header() {
+        let temp = TempDir::new();
+        let path = temp.db();
+        let mut pager = Pager::create(&path).unwrap();
+        pager.file.write_all(&[0x1a; PAGE_SIZE]).unwrap();
+        pager.file.write_all(&[0xcb; PAGE_SIZE]).unwrap();
+        drop(pager);
+        let mut pager = Pager::open(path).unwrap();
+        let mut page = [0; PAGE_SIZE];
+        pager.read_page(1, &mut page).unwrap();
+        assert_eq!(page, [0xcb; PAGE_SIZE]);
+        pager.read_page(0, &mut page).unwrap();
+        assert_eq!(page, [0x1a; PAGE_SIZE]);
     }
 
     #[test]
