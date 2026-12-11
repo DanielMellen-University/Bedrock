@@ -161,6 +161,29 @@ mod tests {
     }
 
     #[test]
+    fn page_bytes_survive_close_and_reopen() {
+        let temp = TempDir::new();
+        let path = temp.db();
+        let first = std::array::from_fn(|i| (i as u8).wrapping_mul(29));
+        let second = std::array::from_fn(|i| ((i / 16) as u8) ^ 0xa7);
+        {
+            let mut pager = Pager::create(&path).unwrap();
+            let first_number = pager.append_page(&[0; PAGE_SIZE]).unwrap();
+            assert_eq!(pager.append_page(&second).unwrap(), 1);
+            pager.write_page(first_number, &first).unwrap();
+            pager.sync().unwrap();
+        }
+        let mut reopened = Pager::open(&path).unwrap();
+        assert_eq!(reopened.page_count(), 2);
+        let mut output = [0; PAGE_SIZE];
+        reopened.read_page(1, &mut output).unwrap();
+        assert_eq!(output, second);
+        reopened.read_page(0, &mut output).unwrap();
+        assert_eq!(output, first);
+        assert_eq!(reopened.append_page(&[0; PAGE_SIZE]).unwrap(), 2);
+    }
+
+    #[test]
     fn rejects_damaged_and_unsupported_files_on_open() {
         let temp = TempDir::new();
         let path = temp.db();
