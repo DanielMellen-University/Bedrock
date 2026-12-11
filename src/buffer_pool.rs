@@ -65,6 +65,23 @@ impl BufferPool {
         Ok(&mut frame.page)
     }
 
+    /// Write dirty pages and sync the file, including prior evictions.
+    ///
+    /// If writing or syncing fails, resident dirty pages stay dirty for retry.
+    pub fn flush(&mut self) -> io::Result<()> {
+        for (&number, frame) in &self.pages {
+            if frame.dirty {
+                self.pager.write_page(number, &frame.page)?;
+                self.stats.disk_writes = self.stats.disk_writes.saturating_add(1);
+            }
+        }
+        self.pager.sync()?;
+        for frame in self.pages.values_mut() {
+            frame.dirty = false;
+        }
+        Ok(())
+    }
+
     fn load(&mut self, number: u64) -> io::Result<()> {
         if self.pages.contains_key(&number) {
             let old = self
@@ -143,6 +160,18 @@ mod tests {
         fn drop(&mut self) {
             let _ = fs::remove_dir_all(&self.dir);
         }
+    }
+
+    #[test]
+    fn flush_writes_only_dirty_resident_pages() {
+        let fixture = Fixture::new();
+        let mut pool = fixture.pool(2);
+        pool.edit_page(0).unwrap()[3] = 73;
+        pool.read_page(1).unwrap();
+        pool.flush().unwrap();
+        assert_eq!(pool.stats().disk_writes, 1);
+        pool.flush().unwrap();
+        assert_eq!(pool.stats().disk_writes, 1);
     }
 
     #[test]
