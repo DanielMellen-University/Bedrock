@@ -5,6 +5,7 @@
 
 pub mod ast;
 pub mod lexer;
+pub mod pager;
 pub mod parser;
 
 pub use ast::Statement;
