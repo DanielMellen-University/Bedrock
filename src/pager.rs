@@ -161,6 +161,33 @@ mod tests {
     }
 
     #[test]
+    fn rejects_damaged_and_unsupported_files_on_open() {
+        let temp = TempDir::new();
+        let path = temp.db();
+        drop(Pager::create(&path).unwrap());
+        let valid = fs::read(&path).unwrap();
+        for field in [0, 8, 12] {
+            let mut invalid = valid.clone();
+            invalid[field] ^= 0x80;
+            fs::write(&path, &invalid).unwrap();
+            assert_eq!(
+                Pager::open(&path).err().unwrap().kind(),
+                io::ErrorKind::InvalidData
+            );
+            assert_eq!(fs::read(&path).unwrap(), invalid);
+        }
+        for len in [0, PAGE_SIZE - 1, PAGE_SIZE + 1] {
+            let mut invalid = valid.clone();
+            invalid.resize(len, 0);
+            fs::write(&path, invalid).unwrap();
+            assert_eq!(
+                Pager::open(&path).err().unwrap().kind(),
+                io::ErrorKind::InvalidData
+            );
+        }
+    }
+
+    #[test]
     fn rejects_missing_pages_without_mutating_the_file_or_buffer() {
         let temp = TempDir::new();
         let path = temp.db();
