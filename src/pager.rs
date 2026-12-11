@@ -161,6 +161,30 @@ mod tests {
     }
 
     #[test]
+    fn rejects_missing_pages_without_mutating_the_file_or_buffer() {
+        let temp = TempDir::new();
+        let path = temp.db();
+        let mut pager = Pager::create(&path).unwrap();
+        pager.append_page(&[0xe8; PAGE_SIZE]).unwrap();
+        let before = fs::read(path).unwrap();
+        let mut output = [0x39; PAGE_SIZE];
+        for index in [1, u64::MAX] {
+            assert_eq!(
+                pager.read_page(index, &mut output).unwrap_err().kind(),
+                io::ErrorKind::InvalidInput
+            );
+            assert_eq!(
+                pager.write_page(index, &[0; PAGE_SIZE]).unwrap_err().kind(),
+                io::ErrorKind::InvalidInput
+            );
+        }
+        assert_eq!(output, [0x39; PAGE_SIZE]);
+        assert_eq!(pager.page_count(), 1);
+        assert_eq!(fs::read(temp.db()).unwrap(), before);
+        assert!(page_offset(u64::MAX / PAGE_SIZE as u64).is_err());
+    }
+
+    #[test]
     fn appends_sequential_pages_starting_at_zero() {
         let temp = TempDir::new();
         let mut pager = Pager::create(temp.db()).unwrap();
