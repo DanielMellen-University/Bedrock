@@ -7,7 +7,7 @@ use std::{
 use bedrock::{
     pager::{PAGE_SIZE, Pager},
     recovery::{RecoveryReport, recover_files},
-    wal::{Page, Wal, WalPager},
+    wal::{HEADER_LEN, Page, Wal, WalPager},
 };
 
 const PAGES: u64 = 6;
@@ -195,4 +195,115 @@ fn mixed_transactions_leave_only_committed_data() {
     assert_eq!(report.uncommitted_txs, 1);
     assert_eq!(report.aborted_txs, 1);
     assert_eq!(report.next_tx_id, 5);
+}
+
+#[test]
+fn recovering_again_gives_the_same_pages() {
+    let temp = TempDir::new();
+    temp.create();
+    run_mixed_workload(&temp);
+
+    let first = temp.recover();
+    assert_mixed_outcome(&temp);
+    let db_after_first = fs::read(temp.db()).unwrap();
+    let second = temp.recover();
+    let wal_after_second = fs::read(temp.wal()).unwrap();
+    let third = temp.recover();
+
+    assert_eq!(fs::read(temp.db()).unwrap(), db_after_first);
+    assert_eq!(fs::read(temp.wal()).unwrap(), wal_after_second);
+    assert_mixed_outcome(&temp);
+    assert_eq!(second, third);
+    assert_eq!(second.uncommitted_txs, 0);
+    assert_eq!(
+        second.aborted_txs,
+        first.aborted_txs + first.uncommitted_txs
+    );
+    assert_eq!(second.pages_redone, first.pages_redone);
+    assert_eq!(second.pages_undone, first.pages_undone);
+}
+
+#[test]
+fn torn_commit_record_leaves_the_transaction_uncommitted() {
+    const COMMIT_FRAME_LEN: u64 = 16 + 9;
+    for cut in 1..COMMIT_FRAME_LEN {
+        let temp = TempDir::new();
+        temp.create();
+        let mut wp = temp.open();
+        wp.begin(1).unwrap();
+        change(&mut wp, 1, 0, &blank(), &page(1), true);
+        wp.commit(1).unwrap();
+        wp.begin(2).unwrap();
+        change(&mut wp, 2, 1, &blank(), &page(2), true);
+        wp.commit(2).unwrap();
+        wp.sync_store().unwrap();
+        drop(wp);
+        let len = fs::metadata(temp.wal()).unwrap().len();
+        fs::OpenOptions::new()
+            .write(true)
+            .open(temp.wal())
+            .unwrap()
+            .set_len(len - cut)
+            .unwrap();
+
+        let report = temp.recover();
+        assert_eq!(temp.page(0), page(1), "cut {cut}");
+        assert_eq!(temp.page(1), blank(), "cut {cut}");
+        assert_eq!(report.committed_txs, 1, "cut {cut}");
+        assert_eq!(report.uncommitted_txs, 1, "cut {cut}");
+        assert_eq!(
+            report.discarded_tail_len,
+            COMMIT_FRAME_LEN - cut,
+            "cut {cut}"
+        );
+    }
+}
+
+#[test]
+fn torn_page_write_record_is_dropped() {
+    let temp = TempDir::new();
+    temp.create();
+    let mut wp = temp.open();
+    wp.begin(1).unwrap();
+    change(&mut wp, 1, 0, &blank(), &page(1), true);
+    wp.commit(1).unwrap();
+    wp.begin(2).unwrap();
+    change(&mut wp, 2, 1, &blank(), &page(2), false);
+    wp.sync_log().unwrap();
+    drop(wp);
+    let len = fs::metadata(temp.wal()).unwrap().len();
+    fs::OpenOptions::new()
+        .write(true)
+        .open(temp.wal())
+        .unwrap()
+        .set_len(len - 100)
+        .unwrap();
+
+    let report = temp.recover();
+    assert_eq!(temp.page(0), page(1));
+    assert_eq!(temp.page(1), blank());
+    assert_eq!(report.committed_txs, 1);
+    assert_eq!(report.uncommitted_txs, 1);
+    assert_eq!(report.pages_undone, 0);
+    assert!(report.discarded_tail_len > 0);
+}
+
+#[test]
+fn damage_in_the_middle_of_the_log_is_invalid_data() {
+    let temp = TempDir::new();
+    temp.create();
+    let mut wp = temp.open();
+    wp.begin(1).unwrap();
+    change(&mut wp, 1, 0, &blank(), &page(1), false);
+    wp.commit(1).unwrap();
+    drop(wp);
+    let mut bytes = fs::read(temp.wal()).unwrap();
+    bytes[HEADER_LEN + 20] ^= 0xff;
+    fs::write(temp.wal(), &bytes).unwrap();
+    let db_before = fs::read(temp.db()).unwrap();
+
+    let error = recover_files(temp.db(), temp.wal()).unwrap_err();
+    assert_eq!(error.kind(), io::ErrorKind::InvalidData);
+    assert_eq!(fs::read(temp.db()).unwrap(), db_before);
+    assert_eq!(fs::read(temp.wal()).unwrap(), bytes);
 }
