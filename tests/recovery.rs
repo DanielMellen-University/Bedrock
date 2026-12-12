@@ -412,6 +412,23 @@ fn expected_pages(plan: &[TxPlan], committed: &BTreeSet<u64>) -> Vec<Box<Page>> 
     pages
 }
 
+/// Number of progress lines a worker prints when nothing stops it.
+fn event_count(plan: &[TxPlan]) -> u64 {
+    plan.iter()
+        .map(|tx| {
+            let deferred = match tx.end {
+                End::Commit => tx
+                    .writes
+                    .iter()
+                    .filter(|w| w.1 == Flush::AfterCommit)
+                    .count(),
+                _ => 0,
+            };
+            (2 + tx.writes.len() + deferred) as u64
+        })
+        .sum()
+}
+
 fn event(kind: &str, tx_id: u64, rng: &mut Rng) {
     println!("ev {kind} {tx_id}");
     std::thread::sleep(Duration::from_micros(rng.below(400)));
@@ -569,4 +586,24 @@ fn worker_that_runs_to_the_end_recovers_to_its_committed_data() {
         .collect();
     assert_eq!(acked, expected_commits);
     check_after_crash(&temp, &plan, &acked);
+}
+
+#[test]
+fn killing_the_writer_at_any_point_never_loses_or_leaks_data() {
+    const RUNS: u64 = 16;
+    let mut commits_seen = 0;
+    for run in 0..RUNS {
+        let seed = run + 1;
+        let plan = plan(seed);
+        let total = event_count(&plan);
+        let mut rng = Rng(seed.wrapping_mul(7919));
+        let kill_after = run * total / RUNS + rng.below(total / RUNS + 1);
+
+        let temp = TempDir::new();
+        temp.create();
+        let acked = run_worker(&temp, seed, Some(kill_after));
+        commits_seen += acked.len();
+        check_after_crash(&temp, &plan, &acked);
+    }
+    assert!(commits_seen > 0, "no run got far enough to commit anything");
 }
