@@ -405,7 +405,7 @@ fn misused_aggregates_are_errors() {
 
 #[test]
 fn ungrouped_columns_are_errors() {
-    let (_temp, mut db) = sales();
+    let (_temp, db) = sales();
     for sql in [
         "SELECT region, COUNT(*) FROM sales",
         "SELECT region, qty FROM sales GROUP BY region",
@@ -423,7 +423,7 @@ fn ungrouped_columns_are_errors() {
 
 #[test]
 fn bad_arguments_are_errors() {
-    let (_temp, mut db) = sales();
+    let (_temp, db) = sales();
     assert!(matches!(
         db.query("SELECT SUM(region) FROM sales"),
         Err(EngineError::Eval(EvalError::TypeMismatch(_)))

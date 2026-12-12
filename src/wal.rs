@@ -1137,7 +1137,7 @@ mod tests {
         assert!(db.flushed_lsn() >= lsn);
         db.commit(1).unwrap();
         db.sync_store().unwrap();
-        let (mut pager, mut wal) = db.into_parts();
+        let (pager, mut wal) = db.into_parts();
         let mut page = [0; PAGE_SIZE];
         pager.read_page(1, &mut page).unwrap();
         assert_eq!(page, after);

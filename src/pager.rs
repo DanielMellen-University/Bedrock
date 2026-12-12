@@ -4,6 +4,7 @@ use std::{
     fs::{File, OpenOptions},
     io::{self, Read, Seek, SeekFrom, Write},
     path::Path,
+    sync::Mutex,
 };
 
 pub const PAGE_SIZE: usize = 4096;
@@ -11,7 +12,9 @@ const MAGIC: &[u8; 8] = b"BEDROCK\0";
 const VERSION: u32 = 1;
 
 pub struct Pager {
-    file: File,
+    // Behind a mutex so pages can be read through a shared reference:
+    // many readers may hold the pager at once, writes still need `&mut`.
+    file: Mutex<File>,
     page_count: u64,
 }
 
@@ -29,7 +32,7 @@ impl Pager {
         header[12..16].copy_from_slice(&(PAGE_SIZE as u32).to_le_bytes());
         file.write_all(&header)?;
         Ok(Self {
-            file,
+            file: Mutex::new(file),
             page_count: 0,
         })
     }
@@ -65,7 +68,7 @@ impl Pager {
             ));
         }
         Ok(Self {
-            file,
+            file: Mutex::new(file),
             page_count: len / PAGE_SIZE as u64 - 1,
         })
     }
@@ -75,26 +78,39 @@ impl Pager {
         self.page_count
     }
 
-    /// Read an existing page by its zero-based number.
-    pub fn read_page(&mut self, number: u64, page: &mut [u8; PAGE_SIZE]) -> io::Result<()> {
+    /// Read an existing page by its zero-based number. Takes a shared
+    /// reference so concurrent readers can read pages at the same time.
+    pub fn read_page(&self, number: u64, page: &mut [u8; PAGE_SIZE]) -> io::Result<()> {
         let offset = self.existing_offset(number)?;
-        self.file.seek(SeekFrom::Start(offset))?;
-        self.file.read_exact(page)
+        let mut file = self
+            .file
+            .lock()
+            .unwrap_or_else(|poison| poison.into_inner());
+        file.seek(SeekFrom::Start(offset))?;
+        file.read_exact(page)
     }
 
     /// Overwrite an existing page without extending the file.
     pub fn write_page(&mut self, number: u64, page: &[u8; PAGE_SIZE]) -> io::Result<()> {
         let offset = self.existing_offset(number)?;
-        self.file.seek(SeekFrom::Start(offset))?;
-        self.file.write_all(page)
+        let file = self
+            .file
+            .get_mut()
+            .unwrap_or_else(|poison| poison.into_inner());
+        file.seek(SeekFrom::Start(offset))?;
+        file.write_all(page)
     }
 
     /// Append one full page and return its zero-based page number.
     pub fn append_page(&mut self, page: &[u8; PAGE_SIZE]) -> io::Result<u64> {
         let number = self.page_count;
         let offset = page_offset(number)?;
-        self.file.seek(SeekFrom::Start(offset))?;
-        self.file.write_all(page)?;
+        let file = self
+            .file
+            .get_mut()
+            .unwrap_or_else(|poison| poison.into_inner());
+        file.seek(SeekFrom::Start(offset))?;
+        file.write_all(page)?;
         self.page_count += 1;
         Ok(number)
     }
@@ -111,7 +127,10 @@ impl Pager {
 
     /// Write pending file data and metadata to durable storage.
     pub fn sync(&self) -> io::Result<()> {
-        self.file.sync_all()
+        self.file
+            .lock()
+            .unwrap_or_else(|poison| poison.into_inner())
+            .sync_all()
     }
 }
 
@@ -251,8 +270,18 @@ mod tests {
         let temp = TempDir::new();
         let path = temp.db();
         let mut pager = Pager::create(&path).unwrap();
-        pager.file.write_all(&[0x1a; PAGE_SIZE]).unwrap();
-        pager.file.write_all(&[0xcb; PAGE_SIZE]).unwrap();
+        pager
+            .file
+            .get_mut()
+            .unwrap()
+            .write_all(&[0x1a; PAGE_SIZE])
+            .unwrap();
+        pager
+            .file
+            .get_mut()
+            .unwrap()
+            .write_all(&[0xcb; PAGE_SIZE])
+            .unwrap();
         drop(pager);
         let mut pager = Pager::open(&path).unwrap();
         pager.write_page(0, &[0xd8; PAGE_SIZE]).unwrap();
@@ -269,10 +298,20 @@ mod tests {
         let temp = TempDir::new();
         let path = temp.db();
         let mut pager = Pager::create(&path).unwrap();
-        pager.file.write_all(&[0x1a; PAGE_SIZE]).unwrap();
-        pager.file.write_all(&[0xcb; PAGE_SIZE]).unwrap();
+        pager
+            .file
+            .get_mut()
+            .unwrap()
+            .write_all(&[0x1a; PAGE_SIZE])
+            .unwrap();
+        pager
+            .file
+            .get_mut()
+            .unwrap()
+            .write_all(&[0xcb; PAGE_SIZE])
+            .unwrap();
         drop(pager);
-        let mut pager = Pager::open(path).unwrap();
+        let pager = Pager::open(path).unwrap();
         let mut page = [0; PAGE_SIZE];
         pager.read_page(1, &mut page).unwrap();
         assert_eq!(page, [0xcb; PAGE_SIZE]);

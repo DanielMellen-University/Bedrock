@@ -185,7 +185,7 @@ mod tests {
             *pool.edit_page(0).unwrap() = b; // evicts page 2
             pool.flush().unwrap(); // writes page 0 and syncs both writes
         }
-        let mut file = Pager::open(&fixture.path).unwrap();
+        let file = Pager::open(&fixture.path).unwrap();
         let mut bytes = [0; PAGE_SIZE];
         file.read_page(2, &mut bytes).unwrap();
         assert_eq!(bytes, a);

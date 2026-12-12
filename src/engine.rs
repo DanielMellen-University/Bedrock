@@ -143,7 +143,7 @@ impl Database {
     /// Open an existing database file.
     pub fn open(path: impl AsRef<Path>) -> Result<Database, EngineError> {
         let mut pager = Pager::open(path)?;
-        let mut catalog = Catalog::open(&mut pager)?;
+        let mut catalog = Catalog::open(&pager)?;
         if pager.page_count() == 0 {
             catalog.save(&mut pager)?;
         }
@@ -177,11 +177,23 @@ impl Database {
     }
 
     /// Run a single `SELECT` and return its rows.
-    pub fn query(&mut self, sql: &str) -> Result<QueryResult, EngineError> {
+    pub fn query(&self, sql: &str) -> Result<QueryResult, EngineError> {
         match parse_statement(sql)? {
             Statement::Select(select) => self.select(&select),
             _ => Err(EngineError::Invalid(
                 "query needs a SELECT statement".into(),
+            )),
+        }
+    }
+
+    /// Run one parsed `SELECT` through a shared reference, so concurrent
+    /// readers can run at the same time. Anything else is an error; writes
+    /// go through [`Database::execute`].
+    pub fn execute_read(&self, statement: &Statement) -> Result<ExecResult, EngineError> {
+        match statement {
+            Statement::Select(select) => Ok(ExecResult::Rows(self.select(select)?)),
+            _ => Err(EngineError::Invalid(
+                "execute_read needs a SELECT statement".into(),
             )),
         }
     }
@@ -222,9 +234,9 @@ impl Database {
     }
 
     /// Every stored row of the table.
-    fn rows(&mut self, schema: &TableSchema) -> Result<Vec<Row>, EngineError> {
+    fn rows(&self, schema: &TableSchema) -> Result<Vec<Row>, EngineError> {
         match schema.root_page {
-            Some(root) => Ok(table::scan(&mut self.pager, root)?),
+            Some(root) => Ok(table::scan(&self.pager, root)?),
             None => Ok(Vec::new()),
         }
     }
@@ -392,7 +404,7 @@ fn check_unique<'a>(
 }
 
 impl Database {
-    fn select(&mut self, select: &Select) -> Result<QueryResult, EngineError> {
+    fn select(&self, select: &Select) -> Result<QueryResult, EngineError> {
         query::check_supported(select)?;
         let source = match &select.from {
             None => Source::no_table(),
@@ -602,7 +614,7 @@ mod tests {
         ));
         let root = db.catalog().table("t").unwrap().root_page.unwrap();
         assert_eq!(
-            table::scan(&mut db.pager, root).unwrap(),
+            table::scan(&db.pager, root).unwrap(),
             vec![
                 vec![Value::Integer(1), Value::Real(2.0), Value::Text("a".into())],
                 vec![Value::Integer(2), Value::Real(1.5), Value::Null],
@@ -647,7 +659,7 @@ mod tests {
             Err(EngineError::Type { .. })
         ));
         let root = db.catalog().table("t").unwrap().root_page.unwrap();
-        assert_eq!(table::scan(&mut db.pager, root).unwrap().len(), 4);
+        assert_eq!(table::scan(&db.pager, root).unwrap().len(), 4);
     }
 
     #[test]
@@ -806,7 +818,7 @@ mod tests {
     #[test]
     fn bad_order_by_and_limit_are_rejected_before_any_row_is_returned() {
         let temp = TempDir::new();
-        let mut db = scores_db(&temp);
+        let db = scores_db(&temp);
         assert!(matches!(
             db.query("SELECT id FROM t ORDER BY nope"),
             Err(EngineError::Eval(EvalError::NoSuchColumn(_)))

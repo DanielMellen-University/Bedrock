@@ -59,7 +59,7 @@ impl TempDir {
     }
 
     fn page(&self, number: u64) -> Box<Page> {
-        let mut pager = Pager::open(self.db()).unwrap();
+        let pager = Pager::open(self.db()).unwrap();
         let mut page = blank();
         pager.read_page(number, &mut page).unwrap();
         page

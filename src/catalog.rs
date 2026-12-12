@@ -784,7 +784,7 @@ fn parse_page(page: &[u8; PAGE_SIZE]) -> Result<(u64, &[u8]), CatalogError> {
 impl Catalog {
     /// Read the catalog from a database file. A file with no pages yet has an
     /// empty catalog. Page 0 of any other file must be a catalog page.
-    pub fn open(pager: &mut Pager) -> Result<Catalog, CatalogError> {
+    pub fn open(pager: &Pager) -> Result<Catalog, CatalogError> {
         if pager.page_count() == 0 {
             return Ok(Catalog::new());
         }
@@ -1402,8 +1402,8 @@ mod tests {
     #[test]
     fn a_new_file_has_an_empty_catalog() {
         let dir = TempDir::new();
-        let mut pager = Pager::create(dir.db()).unwrap();
-        let catalog = Catalog::open(&mut pager).unwrap();
+        let pager = Pager::create(dir.db()).unwrap();
+        let catalog = Catalog::open(&pager).unwrap();
         assert!(catalog.tables().is_empty());
         assert!(catalog.pages().is_empty());
         assert_eq!(pager.page_count(), 0);
@@ -1417,8 +1417,8 @@ mod tests {
         catalog.save(&mut pager).unwrap();
         assert_eq!(catalog.pages(), &[0]);
         drop(pager);
-        let mut pager = Pager::open(dir.db()).unwrap();
-        let back = Catalog::open(&mut pager).unwrap();
+        let pager = Pager::open(dir.db()).unwrap();
+        let back = Catalog::open(&pager).unwrap();
         assert_eq!(back.tables(), catalog.tables());
         assert_eq!(back.pages(), &[0]);
     }
@@ -1438,7 +1438,7 @@ mod tests {
         let pages = catalog.pages().to_vec();
         assert!(pages.len() > 1);
         assert_eq!(pager.page_count(), pages.len() as u64);
-        let back = Catalog::open(&mut pager).unwrap();
+        let back = Catalog::open(&pager).unwrap();
         assert_eq!(back.tables(), catalog.tables());
         assert_eq!(back.pages(), pages);
 
@@ -1450,7 +1450,7 @@ mod tests {
         catalog.save(&mut pager).unwrap();
         assert_eq!(catalog.pages(), pages);
         assert_eq!(pager.page_count(), pages.len() as u64);
-        let back = Catalog::open(&mut pager).unwrap();
+        let back = Catalog::open(&pager).unwrap();
         assert_eq!(back.tables().len(), 10);
         assert_eq!(back.pages(), pages);
     }
@@ -1461,7 +1461,7 @@ mod tests {
         let mut pager = Pager::create(dir.db()).unwrap();
         pager.append_page(&[0; PAGE_SIZE]).unwrap();
         assert!(matches!(
-            Catalog::open(&mut pager),
+            Catalog::open(&pager),
             Err(CatalogError::Corrupt(_))
         ));
         let mut catalog = Catalog::new();
@@ -1475,7 +1475,7 @@ mod tests {
     fn creating_and_dropping_saves_each_time() {
         let dir = TempDir::new();
         let mut pager = Pager::create(dir.db()).unwrap();
-        let mut catalog = Catalog::open(&mut pager).unwrap();
+        let mut catalog = Catalog::open(&pager).unwrap();
         assert!(
             catalog
                 .create_table_from_sql(&mut pager, "CREATE TABLE t (a INTEGER, b TEXT)")
@@ -1483,18 +1483,18 @@ mod tests {
         );
         let stmt = create_index("CREATE INDEX i ON t (b)");
         assert!(catalog.create_index(&mut pager, &stmt).unwrap());
-        assert_eq!(Catalog::open(&mut pager).unwrap().indexes().len(), 1);
+        assert_eq!(Catalog::open(&pager).unwrap().indexes().len(), 1);
         assert!(catalog.drop_index(&mut pager, "i", false).unwrap());
-        assert!(Catalog::open(&mut pager).unwrap().indexes().is_empty());
+        assert!(Catalog::open(&pager).unwrap().indexes().is_empty());
         assert!(catalog.drop_table(&mut pager, "t", false).unwrap());
-        assert!(Catalog::open(&mut pager).unwrap().tables().is_empty());
+        assert!(Catalog::open(&pager).unwrap().tables().is_empty());
     }
 
     #[test]
     fn skipped_and_failed_changes_leave_the_catalog_alone() {
         let dir = TempDir::new();
         let mut pager = Pager::create(dir.db()).unwrap();
-        let mut catalog = Catalog::open(&mut pager).unwrap();
+        let mut catalog = Catalog::open(&pager).unwrap();
         catalog
             .create_table_from_sql(&mut pager, "CREATE TABLE t (a INTEGER)")
             .unwrap();
@@ -1512,14 +1512,14 @@ mod tests {
             Err(CatalogError::Parse(_))
         ));
         assert_eq!(catalog.tables().len(), 1);
-        assert_eq!(Catalog::open(&mut pager).unwrap().tables().len(), 1);
+        assert_eq!(Catalog::open(&pager).unwrap().tables().len(), 1);
     }
 
     #[test]
     fn execute_runs_ddl_and_refuses_the_rest() {
         let dir = TempDir::new();
         let mut pager = Pager::create(dir.db()).unwrap();
-        let mut catalog = Catalog::open(&mut pager).unwrap();
+        let mut catalog = Catalog::open(&pager).unwrap();
         for sql in [
             "CREATE TABLE t (a INTEGER, b TEXT)",
             "CREATE INDEX i ON t (a)",
@@ -1544,7 +1544,7 @@ mod tests {
     fn root_pages_are_saved() {
         let dir = TempDir::new();
         let mut pager = Pager::create(dir.db()).unwrap();
-        let mut catalog = Catalog::open(&mut pager).unwrap();
+        let mut catalog = Catalog::open(&pager).unwrap();
         catalog
             .create_table_from_sql(&mut pager, "CREATE TABLE t (a INTEGER)")
             .unwrap();
@@ -1553,7 +1553,7 @@ mod tests {
             .unwrap();
         catalog.set_table_root(&mut pager, "T", 5).unwrap();
         catalog.set_index_root(&mut pager, "I", 6).unwrap();
-        let back = Catalog::open(&mut pager).unwrap();
+        let back = Catalog::open(&pager).unwrap();
         assert_eq!(back.table("t").unwrap().root_page, Some(5));
         assert_eq!(back.index("i").unwrap().root_page, Some(6));
         assert!(catalog.set_table_root(&mut pager, "nope", 1).is_err());
