@@ -109,6 +109,29 @@ fn analyze(records: &[LogRecord], page_count: u64) -> io::Result<Analysis> {
     })
 }
 
+/// Copy the `after` image of each committed page write into the store.
+fn redo<S: PageStore>(
+    store: &mut S,
+    records: &[LogRecord],
+    analysis: &Analysis,
+) -> io::Result<u64> {
+    let mut redone = 0;
+    for log in records {
+        if let Record::PageWrite {
+            tx_id,
+            page_number,
+            after,
+            ..
+        } = &log.record
+            && analysis.outcomes[tx_id] == Outcome::Committed
+        {
+            store.write_page(*page_number, after)?;
+            redone += 1;
+        }
+    }
+    Ok(redone)
+}
+
 /// Recover `store` from `wal` after a crash.
 ///
 /// The log must already be open, which drops a torn final record. Damage
@@ -119,12 +142,13 @@ pub fn recover<S: PageStore, L: LogIo>(
 ) -> io::Result<RecoveryReport> {
     let records = wal.read_all()?;
     let analysis = analyze(&records, store.page_count())?;
+    let pages_redone = redo(store, &records, &analysis)?;
     Ok(RecoveryReport {
         records_scanned: records.len() as u64,
         committed_txs: analysis.count(Outcome::Committed),
         uncommitted_txs: analysis.count(Outcome::InFlight),
         aborted_txs: analysis.count(Outcome::Aborted),
-        pages_redone: 0,
+        pages_redone,
         pages_undone: 0,
         next_tx_id: analysis.next_tx_id,
         discarded_tail_len: wal.discarded_tail_len(),
@@ -135,6 +159,38 @@ pub fn recover<S: PageStore, L: LogIo>(
 mod tests {
     use super::*;
     use crate::{pager::PAGE_SIZE, wal::Page};
+
+    struct MemStore(Vec<Box<Page>>);
+
+    impl MemStore {
+        fn new(pages: usize) -> Self {
+            Self((0..pages).map(|_| page(0)).collect())
+        }
+
+        fn first_bytes(&self) -> Vec<u8> {
+            self.0.iter().map(|p| p[0]).collect()
+        }
+    }
+
+    impl PageStore for MemStore {
+        fn page_count(&self) -> u64 {
+            self.0.len() as u64
+        }
+
+        fn read_page(&mut self, number: u64, out: &mut Page) -> io::Result<()> {
+            *out = *self.0[number as usize];
+            Ok(())
+        }
+
+        fn write_page(&mut self, number: u64, data: &Page) -> io::Result<()> {
+            *self.0[number as usize] = *data;
+            Ok(())
+        }
+
+        fn sync(&mut self) -> io::Result<()> {
+            Ok(())
+        }
+    }
 
     fn page(seed: u8) -> Box<Page> {
         Box::new([seed; PAGE_SIZE])
@@ -214,5 +270,34 @@ mod tests {
             Record::Commit { tx_id: 1 },
         ]);
         invalid(vec![Record::Begin { tx_id: 1 }, write(1, 4, 0, 1)]);
+    }
+    fn run_redo(records: Vec<Record>, pages: usize) -> (MemStore, u64) {
+        let records = log(records);
+        let analysis = analyze(&records, pages as u64).unwrap();
+        let mut store = MemStore::new(pages);
+        let redone = redo(&mut store, &records, &analysis).unwrap();
+        (store, redone)
+    }
+
+    #[test]
+    fn redo_replays_only_committed_writes_in_log_order() {
+        let (store, redone) = run_redo(
+            vec![
+                Record::Begin { tx_id: 1 },
+                Record::Begin { tx_id: 2 },
+                Record::Begin { tx_id: 3 },
+                write(1, 0, 0, 10),
+                write(2, 1, 0, 20),
+                write(3, 2, 0, 30),
+                Record::Commit { tx_id: 1 },
+                Record::Begin { tx_id: 4 },
+                write(4, 0, 10, 40),
+                Record::Commit { tx_id: 4 },
+                Record::Abort { tx_id: 3 },
+            ],
+            4,
+        );
+        assert_eq!(redone, 2);
+        assert_eq!(store.first_bytes(), [40, 0, 0, 0]);
     }
 }
