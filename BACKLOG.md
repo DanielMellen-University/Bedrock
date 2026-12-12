@@ -15,7 +15,7 @@ Items are ranked from highest priority. Agents claim the lowest-numbered open it
 11. **Secondary indexes.** CREATE INDEX and using an index for WHERE lookups. Done when an indexed lookup returns the same rows as a full scan, checked by a test.
 12. **Joins.** INNER JOIN and LEFT JOIN of two or more tables. Done when join results on a fixed dataset match hand-computed answers.
 13. **Aggregates and GROUP BY (done).** COUNT, SUM, AVG, MIN, MAX, with and without GROUP BY. Done when aggregate results match hand-computed answers, including NULL handling.
-14. **One writer, many readers.** A reader-writer lock so many readers run together and writers go one at a time. Done when a threaded test runs many readers during writes with no torn reads.
+14. **One writer, many readers (done).** A reader-writer lock so many readers run together and writers go one at a time. Done when a threaded test runs many readers during writes with no torn reads.
 15. **ORDER BY and LIMIT (done).** Sorting results and cutting them to a count. Done when sorted output matches a reference sort, with and without LIMIT.
 16. **Checkpoints.** Copies logged changes into the main file and trims the log. Done when after a checkpoint the log is smaller and recovery still gives the same data.
 17. **Shell extras (done).** `.tables`, `.schema`, timing, and importing CSV. Done when each shell command works in a scripted session test.
