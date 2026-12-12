@@ -10,6 +10,7 @@ pub mod lexer;
 pub mod pager;
 pub mod parser;
 pub mod recovery;
+pub mod table;
 pub mod types;
 pub mod wal;
 
