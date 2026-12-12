@@ -160,3 +160,37 @@ fn a_file_that_is_not_a_database_is_refused() {
     assert_eq!(output.status.code(), Some(1));
     assert!(stderr(&output).starts_with("bedrock: cannot open"));
 }
+
+#[test]
+fn order_by_and_limit_print_sorted_rows() {
+    let temp = TempDir::new();
+    let output = bedrock(
+        &[&temp.db()],
+        "CREATE TABLE items (id INTEGER PRIMARY KEY, name TEXT, price REAL);\n\
+         INSERT INTO items VALUES (1, 'lamp', 24.5), (2, 'desk', 180), (3, 'chair', 75), (4, 'rug', NULL);\n\
+         SELECT name, price FROM items ORDER BY price DESC LIMIT 3;\n\
+         SELECT name AS item FROM items WHERE price IS NOT NULL ORDER BY item LIMIT 2 OFFSET 1;\n\
+         SELECT id FROM items ORDER BY id LIMIT 0;\n",
+    );
+    assert!(output.status.success(), "stderr: {}", stderr(&output));
+    assert_eq!(stderr(&output), "");
+    assert_eq!(
+        stdout(&output),
+        "Created table items\n\
+         Inserted 4 rows\n\
+         name  | price\n\
+         ------+------\n\
+         desk  | 180.0\n\
+         chair | 75.0\n\
+         lamp  | 24.5\n\
+         (3 rows)\n\
+         item\n\
+         ----\n\
+         desk\n\
+         lamp\n\
+         (2 rows)\n\
+         id\n\
+         --\n\
+         (0 rows)\n"
+    );
+}
