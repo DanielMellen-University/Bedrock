@@ -4,6 +4,8 @@
 //! `WHERE` clause accepts, then the select list computed for each of them.
 //! Sorting and grouping fit between the filter and the projection.
 
+use std::cmp::Ordering;
+
 use crate::{
     ast::{Expr, Select, SelectItem},
     engine::{EngineError, QueryResult},
@@ -188,6 +190,40 @@ fn count(expr: Option<&Expr>, clause: &str) -> Result<Option<usize>, EngineError
     }
 }
 
+/// Where the value of one `ORDER BY` term comes from.
+#[derive(Debug, Clone, PartialEq)]
+pub enum KeySource {
+    /// The output column at this position.
+    Output(usize),
+    /// An expression over the source row.
+    Expr(Expr),
+}
+
+/// One resolved `ORDER BY` term.
+#[derive(Debug, Clone, PartialEq)]
+pub struct SortKey {
+    pub source: KeySource,
+    pub descending: bool,
+}
+
+/// Compare two rows of sort values, one value per key. Each key uses the
+/// total order of `Value::compare`, so `NULL` comes first when ascending and
+/// last when descending. Rows that tie on every key compare equal.
+pub fn compare_keys(keys: &[SortKey], a: &[Value], b: &[Value]) -> Ordering {
+    for (key, (left, right)) in keys.iter().zip(a.iter().zip(b)) {
+        let order = left.compare(right);
+        let order = if key.descending {
+            order.reverse()
+        } else {
+            order
+        };
+        if order != Ordering::Equal {
+            return order;
+        }
+    }
+    Ordering::Equal
+}
+
 /// Run a supported `SELECT` over its source rows.
 pub fn run(select: &Select, source: Source) -> Result<QueryResult, EngineError> {
     let projection = Projection::new(&select.items, &source.scope)?;
@@ -296,5 +332,60 @@ mod tests {
             Window::new(&select("SELECT 1 LIMIT nope")),
             Err(EngineError::Eval(EvalError::NoSuchColumn(_)))
         ));
+    }
+    fn key(position: usize, descending: bool) -> SortKey {
+        SortKey {
+            source: KeySource::Output(position),
+            descending,
+        }
+    }
+
+    fn text(s: &str) -> Value {
+        Value::Text(s.to_string())
+    }
+
+    #[test]
+    fn keys_order_every_type_with_null_first() {
+        let keys = [key(0, false)];
+        let ladder = [
+            vec![Value::Null],
+            vec![int(-5)],
+            vec![Value::Real(0.5)],
+            vec![int(1)],
+            vec![text("a")],
+            vec![text("b")],
+            vec![Value::Blob(vec![0])],
+        ];
+        for pair in ladder.windows(2) {
+            assert_eq!(compare_keys(&keys, &pair[0], &pair[1]), Ordering::Less);
+            assert_eq!(compare_keys(&keys, &pair[1], &pair[0]), Ordering::Greater);
+        }
+    }
+
+    #[test]
+    fn descending_keys_reverse_the_order_and_put_null_last() {
+        let keys = [key(0, true)];
+        assert_eq!(
+            compare_keys(&keys, &[Value::Null], &[int(1)]),
+            Ordering::Greater
+        );
+        assert_eq!(compare_keys(&keys, &[int(2)], &[int(1)]), Ordering::Less);
+    }
+
+    #[test]
+    fn later_keys_break_ties_and_full_ties_are_equal() {
+        let keys = [key(0, false), key(1, true)];
+        assert_eq!(
+            compare_keys(&keys, &[int(1), int(5)], &[int(1), int(9)]),
+            Ordering::Greater
+        );
+        assert_eq!(
+            compare_keys(&keys, &[int(1), int(5)], &[int(2), int(0)]),
+            Ordering::Less
+        );
+        assert_eq!(
+            compare_keys(&keys, &[int(1), int(5)], &[int(1), int(5)]),
+            Ordering::Equal
+        );
     }
 }
