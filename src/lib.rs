@@ -8,6 +8,7 @@ pub mod buffer_pool;
 pub mod lexer;
 pub mod pager;
 pub mod parser;
+pub mod wal;
 
 pub use ast::Statement;
 pub use parser::{ParseError, parse_expression, parse_sql, parse_statement};
