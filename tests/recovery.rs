@@ -1,13 +1,17 @@
 use std::{
-    fs, io,
-    path::PathBuf,
+    collections::BTreeSet,
+    fs,
+    io::{self, BufRead, BufReader},
+    path::{Path, PathBuf},
+    process::{Command, Stdio},
     sync::atomic::{AtomicUsize, Ordering},
+    time::Duration,
 };
 
 use bedrock::{
     pager::{PAGE_SIZE, Pager},
     recovery::{RecoveryReport, recover_files},
-    wal::{HEADER_LEN, Page, Wal, WalPager},
+    wal::{HEADER_LEN, Page, Record, Wal, WalPager},
 };
 
 const PAGES: u64 = 6;
@@ -306,4 +310,263 @@ fn damage_in_the_middle_of_the_log_is_invalid_data() {
     assert_eq!(error.kind(), io::ErrorKind::InvalidData);
     assert_eq!(fs::read(temp.db()).unwrap(), db_before);
     assert_eq!(fs::read(temp.wal()).unwrap(), bytes);
+}
+
+// Crash test. A child process runs a fixed, seeded series of transactions
+// against a database and is killed part way through. The parent then
+// recovers the files and checks them against what the series says each
+// committed transaction wrote.
+
+const WORKER_DIR_ENV: &str = "BEDROCK_CRASH_WORKER_DIR";
+const WORKER_SEED_ENV: &str = "BEDROCK_CRASH_WORKER_SEED";
+const TX_COUNT: u64 = 20;
+
+struct Rng(u64);
+
+impl Rng {
+    fn next(&mut self) -> u64 {
+        self.0 = self.0.wrapping_add(0x9e37_79b9_7f4a_7c15);
+        let mut z = self.0;
+        z = (z ^ (z >> 30)).wrapping_mul(0xbf58_476d_1ce4_e5b9);
+        z = (z ^ (z >> 27)).wrapping_mul(0x94d0_49bb_1331_11eb);
+        z ^ (z >> 31)
+    }
+
+    fn below(&mut self, bound: u64) -> u64 {
+        self.next() % bound
+    }
+}
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum Flush {
+    Never,
+    Now,
+    AfterCommit,
+}
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum End {
+    Commit,
+    Abort,
+    Open,
+}
+
+struct TxPlan {
+    id: u64,
+    writes: Vec<(u64, Flush)>,
+    end: End,
+}
+
+/// The transactions a worker with this seed runs, in order. The last one is
+/// never finished.
+fn plan(seed: u64) -> Vec<TxPlan> {
+    let mut rng = Rng(seed);
+    (1..=TX_COUNT)
+        .map(|id| {
+            let mut pages = Vec::new();
+            for _ in 0..1 + rng.below(3) {
+                let number = rng.below(PAGES);
+                if !pages.contains(&number) {
+                    pages.push(number);
+                }
+            }
+            let writes = pages
+                .into_iter()
+                .map(|number| {
+                    let flush = match rng.below(3) {
+                        0 => Flush::Never,
+                        1 => Flush::Now,
+                        _ => Flush::AfterCommit,
+                    };
+                    (number, flush)
+                })
+                .collect();
+            let end = match rng.below(10) {
+                _ if id == TX_COUNT => End::Open,
+                0..=6 => End::Commit,
+                _ => End::Abort,
+            };
+            TxPlan { id, writes, end }
+        })
+        .collect()
+}
+
+/// What transaction `tx_id` writes to page `number`.
+fn tx_page(tx_id: u64, number: u64) -> Box<Page> {
+    let mut page: Box<Page> = Box::new(std::array::from_fn(|i| {
+        (tx_id.wrapping_mul(131) + number.wrapping_mul(31) + i as u64 * 7) as u8
+    }));
+    page[..8].copy_from_slice(&tx_id.to_le_bytes());
+    page[8..16].copy_from_slice(&number.to_le_bytes());
+    page
+}
+
+/// The database after exactly the transactions in `committed`.
+fn expected_pages(plan: &[TxPlan], committed: &BTreeSet<u64>) -> Vec<Box<Page>> {
+    let mut pages: Vec<Box<Page>> = (0..PAGES).map(|_| blank()).collect();
+    for tx in plan.iter().filter(|tx| committed.contains(&tx.id)) {
+        for &(number, _) in &tx.writes {
+            pages[number as usize] = tx_page(tx.id, number);
+        }
+    }
+    pages
+}
+
+fn event(kind: &str, tx_id: u64, rng: &mut Rng) {
+    println!("ev {kind} {tx_id}");
+    std::thread::sleep(Duration::from_micros(rng.below(400)));
+}
+
+fn work(dir: &Path, seed: u64) {
+    let mut wp = WalPager::new(
+        Pager::open(dir.join("test.db")).unwrap(),
+        Wal::open(dir.join("test.wal")).unwrap(),
+    );
+    let mut rng = Rng(seed ^ 0x5eed);
+    let mut current: Vec<Box<Page>> = (0..PAGES).map(|_| blank()).collect();
+    for tx in plan(seed) {
+        wp.begin(tx.id).unwrap();
+        event("b", tx.id, &mut rng);
+        for &(number, flush) in &tx.writes {
+            let after = tx_page(tx.id, number);
+            let before = std::mem::replace(&mut current[number as usize], after.clone());
+            change(&mut wp, tx.id, number, &before, &after, flush == Flush::Now);
+            event("w", tx.id, &mut rng);
+        }
+        match tx.end {
+            End::Commit => {
+                wp.commit(tx.id).unwrap();
+                event("c", tx.id, &mut rng);
+                for &(number, flush) in &tx.writes {
+                    if flush == Flush::AfterCommit {
+                        wp.write_page(number, &tx_page(tx.id, number)).unwrap();
+                        event("f", tx.id, &mut rng);
+                    }
+                }
+            }
+            End::Abort => {
+                wp.abort(tx.id).unwrap();
+                event("a", tx.id, &mut rng);
+            }
+            End::Open => event("o", tx.id, &mut rng),
+        }
+        if tx.id % 4 == 0 {
+            wp.sync_store().unwrap();
+        }
+    }
+}
+
+/// Entry point for the child process. Does nothing in a normal test run.
+#[test]
+fn crash_worker() {
+    let (Ok(dir), Ok(seed)) = (
+        std::env::var(WORKER_DIR_ENV),
+        std::env::var(WORKER_SEED_ENV),
+    ) else {
+        return;
+    };
+    work(Path::new(&dir), seed.parse().unwrap());
+}
+
+/// Run a worker and return the transactions it reported committed.
+///
+/// With `kill_after`, the worker is killed once it has printed that many
+/// progress lines.
+fn run_worker(temp: &TempDir, seed: u64, kill_after: Option<u64>) -> BTreeSet<u64> {
+    let mut child = Command::new(std::env::current_exe().unwrap())
+        .args(["--exact", "crash_worker", "--nocapture", "--test-threads=1"])
+        .env(WORKER_DIR_ENV, &temp.0)
+        .env(WORKER_SEED_ENV, seed.to_string())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::null())
+        .spawn()
+        .unwrap();
+    let mut lines = BufReader::new(child.stdout.take().unwrap()).lines();
+    let mut acked = BTreeSet::new();
+    let mut seen = 0;
+    let mut killed = false;
+    if kill_after == Some(0) {
+        child.kill().unwrap();
+        killed = true;
+    }
+    while let Some(Ok(line)) = lines.next() {
+        let Some(rest) = line.strip_prefix("ev ") else {
+            continue;
+        };
+        seen += 1;
+        if let Some(id) = rest.strip_prefix("c ") {
+            acked.insert(id.parse().unwrap());
+        }
+        if !killed && Some(seen) == kill_after {
+            child.kill().unwrap();
+            killed = true;
+        }
+    }
+    let status = child.wait().unwrap();
+    if !killed {
+        assert!(status.success(), "worker failed");
+    }
+    acked
+}
+
+/// Recover the files a worker left behind and check them against the plan.
+fn check_after_crash(temp: &TempDir, plan: &[TxPlan], acked: &BTreeSet<u64>) {
+    let logged: BTreeSet<u64> = Wal::open(temp.wal())
+        .unwrap()
+        .read_all()
+        .unwrap()
+        .iter()
+        .filter_map(|log| match log.record {
+            Record::Commit { tx_id } => Some(tx_id),
+            _ => None,
+        })
+        .collect();
+    assert!(
+        acked.is_subset(&logged),
+        "a reported commit is missing from the log"
+    );
+    let unreported: Vec<u64> = logged.difference(acked).copied().collect();
+    assert!(
+        unreported.len() <= 1,
+        "more than one commit the worker never reported"
+    );
+    for id in &unreported {
+        let tx = plan.iter().find(|tx| tx.id == *id).unwrap();
+        assert!(tx.end == End::Commit);
+    }
+
+    let first = temp.recover();
+    assert_eq!(first.committed_txs, logged.len() as u64);
+    let expected = expected_pages(plan, &logged);
+    for (number, want) in expected.iter().enumerate() {
+        assert!(
+            *temp.page(number as u64) == **want,
+            "page {number} does not hold exactly the committed data"
+        );
+    }
+
+    let second = temp.recover();
+    assert_eq!(second.pages_redone, first.pages_redone);
+    assert_eq!(second.pages_undone, first.pages_undone);
+    for (number, want) in expected.iter().enumerate() {
+        assert!(
+            *temp.page(number as u64) == **want,
+            "page {number} changed on second recovery"
+        );
+    }
+}
+
+#[test]
+fn worker_that_runs_to_the_end_recovers_to_its_committed_data() {
+    let temp = TempDir::new();
+    temp.create();
+    let acked = run_worker(&temp, 99, None);
+    let plan = plan(99);
+    let expected_commits: BTreeSet<u64> = plan
+        .iter()
+        .filter(|tx| tx.end == End::Commit)
+        .map(|tx| tx.id)
+        .collect();
+    assert_eq!(acked, expected_commits);
+    check_after_crash(&temp, &plan, &acked);
 }
