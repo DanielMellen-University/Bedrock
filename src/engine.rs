@@ -841,7 +841,6 @@ mod tests {
         ));
         for sql in [
             "SELECT DISTINCT id FROM t",
-            "SELECT id FROM t GROUP BY id",
             "SELECT * FROM t JOIN t AS u ON t.id = u.id",
         ] {
             assert!(db.query(sql).is_err(), "{sql}");
