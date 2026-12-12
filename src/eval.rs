@@ -80,6 +80,13 @@ impl Scope {
         }
     }
 
+    /// This scope with more columns after the existing ones.
+    pub fn extended(&self, extra: impl IntoIterator<Item = ScopeColumn>) -> Scope {
+        let mut columns = self.columns.clone();
+        columns.extend(extra);
+        Scope { columns }
+    }
+
     pub fn columns(&self) -> &[ScopeColumn] {
         &self.columns
     }
