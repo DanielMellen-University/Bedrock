@@ -7,9 +7,10 @@ use std::{
 use bedrock::{
     ast::{ColumnDef, CreateTable, DataType, Statement},
     catalog::{Catalog, CatalogError, ColumnSchema},
-    pager::Pager,
+    pager::{PAGE_SIZE, Pager},
     parse_statement,
     types::{ColumnType, Value},
+    wal::crc32,
 };
 
 struct TempDir(PathBuf);
@@ -335,4 +336,199 @@ fn a_catalog_larger_than_one_page_survives_a_reopen() {
         assert_eq!(indexes.len(), 1);
         assert_eq!(indexes[0].name, format!("table_{i}_label"));
     }
+}
+fn create_table(sql: &str) -> CreateTable {
+    match parse_statement(sql).unwrap() {
+        Statement::CreateTable(stmt) => stmt,
+        other => panic!("not a CREATE TABLE: {other:?}"),
+    }
+}
+
+/// A database whose catalog spans three pages.
+fn big_database(dir: &TempDir) -> Pager {
+    let mut pager = Pager::create(dir.db()).unwrap();
+    let mut catalog = Catalog::open(&mut pager).unwrap();
+    for i in 0..220 {
+        let sql =
+            format!("CREATE TABLE table_with_a_long_name_{i} (id INTEGER, label TEXT, note TEXT)");
+        let stmt = create_table(&sql);
+        catalog.add_table(&stmt).unwrap();
+    }
+    catalog.save(&mut pager).unwrap();
+    assert!(catalog.pages().len() >= 3);
+    pager
+}
+
+fn small_database(dir: &TempDir) -> Pager {
+    let mut pager = Pager::create(dir.db()).unwrap();
+    let mut catalog = Catalog::open(&mut pager).unwrap();
+    catalog
+        .create_table_from_sql(&mut pager, "CREATE TABLE t (a INTEGER, b TEXT NOT NULL)")
+        .unwrap();
+    pager
+}
+
+fn read(pager: &mut Pager, number: u64) -> [u8; PAGE_SIZE] {
+    let mut page = [0; PAGE_SIZE];
+    pager.read_page(number, &mut page).unwrap();
+    page
+}
+
+/// Put a correct checksum on a page after the test edited it.
+fn reseal(page: &mut [u8; PAGE_SIZE]) {
+    let len = u32::from_le_bytes([page[16], page[17], page[18], page[19]]) as usize;
+    let mut covered = page[..20].to_vec();
+    covered.extend_from_slice(&page[24..24 + len]);
+    page[20..24].copy_from_slice(&crc32(&covered).to_le_bytes());
+}
+
+fn assert_corrupt(pager: &mut Pager) {
+    match Catalog::open(pager) {
+        Err(CatalogError::Corrupt(_)) => {}
+        Err(other) => panic!("expected a corrupt catalog error, got {other}"),
+        Ok(_) => panic!("damaged catalog opened"),
+    }
+}
+
+#[test]
+fn a_blank_first_page_is_not_a_catalog() {
+    let dir = TempDir::new();
+    let mut pager = Pager::create(dir.db()).unwrap();
+    pager.append_page(&[0; PAGE_SIZE]).unwrap();
+    assert_corrupt(&mut pager);
+}
+
+#[test]
+fn any_changed_byte_in_use_is_caught() {
+    let dir = TempDir::new();
+    let mut pager = small_database(&dir);
+    let original = read(&mut pager, 0);
+    let used =
+        24 + u32::from_le_bytes([original[16], original[17], original[18], original[19]]) as usize;
+    for position in 0..used {
+        let mut page = original;
+        page[position] ^= 0x01;
+        pager.write_page(0, &page).unwrap();
+        assert_corrupt(&mut pager);
+    }
+    pager.write_page(0, &original).unwrap();
+    assert!(Catalog::open(&mut pager).is_ok());
+}
+
+#[test]
+fn bytes_after_the_payload_are_ignored() {
+    let dir = TempDir::new();
+    let mut pager = small_database(&dir);
+    let mut page = read(&mut pager, 0);
+    page[PAGE_SIZE - 1] = 0xff;
+    pager.write_page(0, &page).unwrap();
+    assert_eq!(Catalog::open(&mut pager).unwrap().tables().len(), 1);
+}
+
+#[test]
+fn a_wrong_version_or_length_is_caught_even_with_a_good_checksum() {
+    let dir = TempDir::new();
+    let mut pager = small_database(&dir);
+    let original = read(&mut pager, 0);
+
+    let mut version = original;
+    version[4] = 2;
+    reseal(&mut version);
+    pager.write_page(0, &version).unwrap();
+    assert_corrupt(&mut pager);
+
+    let mut length = original;
+    length[16..20].copy_from_slice(&(PAGE_SIZE as u32).to_le_bytes());
+    reseal_without_reading(&mut length);
+    pager.write_page(0, &length).unwrap();
+    assert_corrupt(&mut pager);
+}
+
+/// Like `reseal›, but for a length that is out of range, so the checksum is
+/// just filled with something.
+fn reseal_without_reading(page: &mut [u8; PAGE_SIZE]) {
+    page[20..24].copy_from_slice(&0xdead_beef_u32.to_le_bytes());
+}
+
+#[test]
+fn a_payload_that_is_not_a_catalog_is_caught() {
+    let dir = TempDir::new();
+    let mut pager = small_database(&dir);
+    let mut page = read(&mut pager, 0);
+    let len = u32::from_le_bytes([page[16], page[17], page[18], page[19]]) as usize;
+    for byte in &mut page[24..24 + len] {
+        *byte = 0xff;
+    }
+    reseal(&mut page);
+    pager.write_page(0, &page).unwrap();
+    assert_corrupt(&mut pager);
+}
+
+#[test]
+fn a_chain_that_leaves_the_file_is_caught() {
+    let dir = TempDir::new();
+    let mut pager = small_database(&dir);
+    let mut page = read(&mut pager, 0);
+    page[8..16].copy_from_slice(&99u64.to_le_bytes());
+    reseal(&mut page);
+    pager.write_page(0, &page).unwrap();
+    assert_corrupt(&mut pager);
+}
+
+#[test]
+fn a_chain_into_a_non_catalog_page_is_caught() {
+    let dir = TempDir::new();
+    let mut pager = small_database(&dir);
+    let other = pager.append_page(&[7; PAGE_SIZE]).unwrap();
+    let mut page = read(&mut pager, 0);
+    page[8..16].copy_from_slice(&other.to_le_bytes());
+    reseal(&mut page);
+    pager.write_page(0, &page).unwrap();
+    assert_corrupt(&mut pager);
+}
+
+#[test]
+fn chain_loops_are_caught() {
+    let dir = TempDir::new();
+    let mut pager = big_database(&dir);
+    assert!(Catalog::open(&mut pager).is_ok());
+
+    let mut second = read(&mut pager, 1);
+    let following = u64::from_le_bytes(second[8..16].try_into().unwrap());
+    assert_ne!(following, 0);
+    let mut self_loop = second;
+    self_loop[8..16].copy_from_slice(&1u64.to_le_bytes());
+    reseal(&mut self_loop);
+    pager.write_page(1, &self_loop).unwrap();
+    assert_corrupt(&mut pager);
+
+    let mut third = read(&mut pager, following);
+    third[8..16].copy_from_slice(&1u64.to_le_bytes());
+    reseal(&mut third);
+    pager.write_page(following, &third).unwrap();
+    second[8..16].copy_from_slice(&following.to_le_bytes());
+    reseal(&mut second);
+    pager.write_page(1, &second).unwrap();
+    assert_corrupt(&mut pager);
+}
+
+#[test]
+fn a_damaged_later_page_is_caught() {
+    let dir = TempDir::new();
+    let mut pager = big_database(&dir);
+    let mut page = read(&mut pager, 1);
+    page[100] ^= 0x40;
+    pager.write_page(1, &page).unwrap();
+    assert_corrupt(&mut pager);
+}
+
+#[test]
+fn a_chain_cut_short_is_caught() {
+    let dir = TempDir::new();
+    let mut pager = big_database(&dir);
+    let mut head = read(&mut pager, 0);
+    head[8..16].copy_from_slice(&0u64.to_le_bytes());
+    reseal(&mut head);
+    pager.write_page(0, &head).unwrap();
+    assert_corrupt(&mut pager);
 }
