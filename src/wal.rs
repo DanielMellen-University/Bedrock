@@ -26,7 +26,7 @@
 //! and the two page images for page writes.
 
 use std::{
-    collections::BTreeSet,
+    collections::{BTreeMap, BTreeSet},
     fs::{File, OpenOptions},
     io::{self, Read, Seek, SeekFrom, Write},
     path::Path,
@@ -536,6 +536,8 @@ pub struct WalPager<S: PageStore = Pager, L: LogIo = File> {
     store: S,
     wal: Wal<L>,
     active: BTreeSet<u64>,
+    /// Latest logged image of each page that has not reached the store yet.
+    unwritten: BTreeMap<u64, (Lsn, Box<Page>)>,
 }
 
 impl<S: PageStore, L: LogIo> WalPager<S, L> {
@@ -544,6 +546,7 @@ impl<S: PageStore, L: LogIo> WalPager<S, L> {
             store,
             wal,
             active: BTreeSet::new(),
+            unwritten: BTreeMap::new(),
         }
     }
 
@@ -577,6 +580,61 @@ impl<S: PageStore, L: LogIo> WalPager<S, L> {
         self.active.remove(&record.tx_id());
         self.wal.sync()?;
         Ok(lsn)
+    }
+
+    /// Append a page change to the log and return its LSN.
+    ///
+    /// The change is not durable yet and the page is not written. Call
+    /// [`WalPager::write_page`] with the same `after` bytes to apply it.
+    pub fn log_page_write(
+        &mut self,
+        tx_id: u64,
+        page_number: u64,
+        before: &Page,
+        after: &Page,
+    ) -> io::Result<Lsn> {
+        if !self.active.contains(&tx_id) {
+            return Err(invalid_input("transaction is not active"));
+        }
+        if page_number >= self.store.page_count() {
+            return Err(invalid_input("page number is outside the database"));
+        }
+        let lsn = self.wal.append(&Record::PageWrite {
+            tx_id,
+            page_number,
+            before: Box::new(*before),
+            after: Box::new(*after),
+        })?;
+        self.unwritten.insert(page_number, (lsn, Box::new(*after)));
+        Ok(lsn)
+    }
+
+    /// Write a logged page change to the store.
+    ///
+    /// The page must match the latest change logged for `page_number`
+    /// and not have been written since; anything else is rejected without
+    /// touching the store. If the change's log record is not durable yet,
+    /// the log is synced first, so the store never receives a page whose
+    /// record could be lost.
+    pub fn write_page(&mut self, page_number: u64, page: &Page) -> io::Result<()> {
+        let lsn = match self.unwritten.get(&page_number) {
+            None => return Err(invalid_input("page change is not in the log")),
+            Some((_, logged)) if **logged != *page => {
+                return Err(invalid_input("page differs from its logged change"));
+            }
+            Some((lsn, _)) => *lsn,
+        };
+        if self.wal.flushed_lsn() < lsn {
+            self.wal.sync()?;
+        }
+        self.store.write_page(page_number, page)?;
+        self.unwritten.remove(&page_number);
+        Ok(())
+    }
+
+    /// Sync the page store. Pages written earlier become durable.
+    pub fn sync_store(&mut self) -> io::Result<()> {
+        self.store.sync()
     }
 
     /// Sync the log without finishing a transaction.
@@ -1056,5 +1114,86 @@ mod tests {
             io::ErrorKind::InvalidInput
         );
         assert_eq!(db.wal().read_all().unwrap().len(), 2);
+    }
+
+    fn open_db(temp: &TempDir, pages: u8) -> WalPager {
+        let mut pager = Pager::create(temp.0.join("test.db")).unwrap();
+        for seed in 0..pages {
+            pager.append_page(&sample_page(seed)).unwrap();
+        }
+        WalPager::new(pager, Wal::create(temp.log()).unwrap())
+    }
+
+    #[test]
+    fn logged_page_write_reaches_the_file_after_its_record_is_durable() {
+        let temp = TempDir::new();
+        let mut db = open_db(&temp, 2);
+        let before = *sample_page(1);
+        let after = *sample_page(77);
+        db.begin(1).unwrap();
+        let lsn = db.log_page_write(1, 1, &before, &after).unwrap();
+        assert_eq!(db.flushed_lsn(), 0);
+        db.write_page(1, &after).unwrap();
+        assert!(db.flushed_lsn() >= lsn);
+        db.commit(1).unwrap();
+        db.sync_store().unwrap();
+        let (mut pager, mut wal) = db.into_parts();
+        let mut page = [0; PAGE_SIZE];
+        pager.read_page(1, &mut page).unwrap();
+        assert_eq!(page, after);
+        assert_eq!(
+            wal.read_all().unwrap()[1],
+            LogRecord {
+                lsn,
+                record: Record::PageWrite {
+                    tx_id: 1,
+                    page_number: 1,
+                    before: Box::new(before),
+                    after: Box::new(after),
+                },
+            }
+        );
+    }
+
+    #[test]
+    fn unlogged_or_different_pages_are_rejected_and_the_file_is_untouched() {
+        let temp = TempDir::new();
+        let mut db = open_db(&temp, 2);
+        let original = *sample_page(0);
+        db.begin(1).unwrap();
+        assert_eq!(
+            db.write_page(0, &[9; PAGE_SIZE]).unwrap_err().kind(),
+            io::ErrorKind::InvalidInput
+        );
+        db.log_page_write(1, 0, &original, &[5; PAGE_SIZE]).unwrap();
+        assert_eq!(
+            db.write_page(0, &[6; PAGE_SIZE]).unwrap_err().kind(),
+            io::ErrorKind::InvalidInput
+        );
+        assert_eq!(
+            db.write_page(1, &[5; PAGE_SIZE]).unwrap_err().kind(),
+            io::ErrorKind::InvalidInput
+        );
+        let mut page = [0; PAGE_SIZE];
+        db.store().read_page(0, &mut page).unwrap();
+        assert_eq!(page, original);
+        db.write_page(0, &[5; PAGE_SIZE]).unwrap();
+        assert_eq!(
+            db.write_page(0, &[5; PAGE_SIZE]).unwrap_err().kind(),
+            io::ErrorKind::InvalidInput,
+            "a page needs a fresh log record for every write"
+        );
+    }
+
+    #[test]
+    fn page_changes_need_an_active_transaction_and_a_real_page() {
+        let temp = TempDir::new();
+        let mut db = open_db(&temp, 1);
+        let page = [1; PAGE_SIZE];
+        assert!(db.log_page_write(1, 0, &page, &page).is_err());
+        db.begin(1).unwrap();
+        assert!(db.log_page_write(1, 1, &page, &page).is_err());
+        assert!(db.log_page_write(1, u64::MAX, &page, &page).is_err());
+        assert_eq!(db.wal().read_all().unwrap().len(), 1);
     }
 }
