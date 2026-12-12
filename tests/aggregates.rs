@@ -4,7 +4,11 @@ use std::{
     sync::atomic::{AtomicUsize, Ordering},
 };
 
-use bedrock::{engine::Database, types::Value};
+use bedrock::{
+    engine::{Database, EngineError},
+    eval::EvalError,
+    types::Value,
+};
 
 struct TempDir(PathBuf);
 
@@ -287,7 +291,7 @@ fn where_group_by_having_order_by_and_limit_work_together() {
             "SELECT region, SUM(qty) AS total FROM sales WHERE region IS NOT NULL \
              GROUP BY region HAVING SUM(qty) >= 10 ORDER BY total DESC"
         ),
-        [vec![text("north"), int(15)], vec![text("south"), int(10)],]
+        [vec![text("north"), int(15)], vec![text("south"), int(10)]]
     );
     assert_eq!(
         rows(
@@ -296,4 +300,146 @@ fn where_group_by_having_order_by_and_limit_work_together() {
         ),
         [vec![text("north"), int(3)], vec![text("south"), int(2)]]
     );
+}
+
+#[test]
+fn expressions_combine_aggregates_and_group_keys() {
+    let (_temp, mut db) = sales();
+    assert_eq!(
+        rows(
+            &mut db,
+            "SELECT region, SUM(qty) / COUNT(qty), COUNT(*) + 1, region || '!' FROM sales GROUP BY region"
+        ),
+        [
+            vec![NULL, int(4), int(2), NULL],
+            vec![text("east"), NULL, int(2), text("east!")],
+            vec![text("north"), int(7), int(4), text("north!")],
+            vec![text("south"), int(5), int(3), text("south!")],
+        ]
+    );
+    assert_eq!(
+        rows(
+            &mut db,
+            "SELECT MAX(qty) - MIN(qty), COUNT(*) * 2 FROM sales"
+        ),
+        [vec![int(7), int(14)]]
+    );
+    assert_eq!(
+        rows(
+            &mut db,
+            "SELECT id % 2, COUNT(*), SUM(qty) FROM sales GROUP BY id % 2"
+        ),
+        [vec![int(0), int(3), int(16)], vec![int(1), int(4), int(13)]]
+    );
+}
+
+#[test]
+fn aggregates_work_in_insert_select() {
+    let (_temp, mut db) = sales();
+    db.execute_sql(
+        "CREATE TABLE totals (region TEXT, total INTEGER);
+         INSERT INTO totals SELECT region, SUM(qty) FROM sales GROUP BY region;",
+    )
+    .unwrap();
+    assert_eq!(
+        rows(&mut db, "SELECT region, total FROM totals ORDER BY region"),
+        [
+            vec![NULL, int(4)],
+            vec![text("east"), NULL],
+            vec![text("north"), int(15)],
+            vec![text("south"), int(10)],
+        ]
+    );
+}
+
+#[test]
+fn integer_sums_overflow_but_real_sums_do_not() {
+    let (_temp, mut db) = sales();
+    db.execute_sql(
+        "CREATE TABLE big (n INTEGER, r REAL);
+         INSERT INTO big VALUES (9223372036854775807, 0.5), (1, 0.5);",
+    )
+    .unwrap();
+    assert!(matches!(
+        db.query("SELECT SUM(n) FROM big"),
+        Err(EngineError::Eval(EvalError::Overflow))
+    ));
+    assert_eq!(
+        rows(&mut db, "SELECT SUM(r), MAX(n) FROM big"),
+        [vec![real(1.0), int(i64::MAX)]]
+    );
+}
+
+#[test]
+fn misused_aggregates_are_errors() {
+    let (_temp, mut db) = sales();
+    for sql in [
+        "SELECT id FROM sales WHERE COUNT(*) > 1",
+        "SELECT SUM(COUNT(qty)) FROM sales",
+        "SELECT region FROM sales GROUP BY COUNT(*)",
+        "SELECT id FROM sales LIMIT COUNT(*)",
+        "SELECT region, COUNT(*) FROM sales GROUP BY region ORDER BY MAX(SUM(qty))",
+    ] {
+        assert!(
+            matches!(
+                db.query(sql),
+                Err(EngineError::Eval(EvalError::MisusedAggregate(_)))
+            ),
+            "{sql}"
+        );
+    }
+    for sql in [
+        "UPDATE sales SET qty = 1 WHERE SUM(qty) > 1",
+        "DELETE FROM sales WHERE COUNT(*) > 1",
+    ] {
+        assert!(
+            matches!(
+                db.execute_sql(sql),
+                Err(EngineError::Eval(EvalError::MisusedAggregate(_)))
+            ),
+            "{sql}"
+        );
+    }
+    assert_eq!(rows(&mut db, "SELECT COUNT(*) FROM sales"), [vec![int(7)]]);
+}
+
+#[test]
+fn ungrouped_columns_are_errors() {
+    let (_temp, mut db) = sales();
+    for sql in [
+        "SELECT region, COUNT(*) FROM sales",
+        "SELECT region, qty FROM sales GROUP BY region",
+        "SELECT region FROM sales GROUP BY region HAVING qty > 1",
+        "SELECT region FROM sales GROUP BY region ORDER BY qty",
+        "SELECT * FROM sales GROUP BY region",
+        "SELECT region || product FROM sales GROUP BY region",
+    ] {
+        assert!(
+            matches!(db.query(sql), Err(EngineError::Invalid(_))),
+            "{sql}"
+        );
+    }
+}
+
+#[test]
+fn bad_arguments_are_errors() {
+    let (_temp, mut db) = sales();
+    assert!(matches!(
+        db.query("SELECT SUM(region) FROM sales"),
+        Err(EngineError::Eval(EvalError::TypeMismatch(_)))
+    ));
+    assert!(matches!(
+        db.query("SELECT AVG(missing) FROM sales"),
+        Err(EngineError::Eval(EvalError::NoSuchColumn(_)))
+    ));
+    for sql in [
+        "SELECT SUM(*) FROM sales",
+        "SELECT COUNT(qty, id) FROM sales",
+        "SELECT MAX() FROM sales",
+    ] {
+        assert!(
+            matches!(db.query(sql), Err(EngineError::Invalid(_))),
+            "{sql}"
+        );
+    }
 }
