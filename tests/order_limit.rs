@@ -229,3 +229,138 @@ fn sorted_output_matches_a_reference_sort() {
         }
     }
 }
+
+fn first_column(db: &mut Database, sql: &str) -> Vec<i64> {
+    db.query(sql)
+        .unwrap()
+        .rows
+        .iter()
+        .map(|row| match row[0] {
+            Value::Integer(n) => n,
+            ref other => panic!("expected an integer, got {other:?}"),
+        })
+        .collect()
+}
+
+fn ids(items: &[Item]) -> Vec<i64> {
+    items.iter().map(|item| item.id).collect()
+}
+
+#[test]
+fn where_then_order_then_limit_matches_the_reference() {
+    let temp = TempDir::new();
+    let mut db = Database::create(temp.db()).unwrap();
+    let items = dataset(240);
+    load(&mut db, &items);
+
+    let kept: Vec<Item> = items
+        .iter()
+        .filter(|item| item.n.is_some_and(|n| n >= 0) && item.t.is_some())
+        .cloned()
+        .collect();
+    let sorted = reference_sort(&kept, &[(Col::T, true), (Col::N, false)]);
+    let expected: Vec<i64> = ids(&sorted).into_iter().skip(3).take(20).collect();
+    assert_eq!(
+        first_column(
+            &mut db,
+            "SELECT id FROM data WHERE n >= 0 AND t IS NOT NULL \
+             ORDER BY t DESC, n LIMIT 20 OFFSET 3"
+        ),
+        expected
+    );
+}
+
+#[test]
+fn aliases_expressions_and_positions_match_the_reference() {
+    let temp = TempDir::new();
+    let mut db = Database::create(temp.db()).unwrap();
+    let items = dataset(120);
+    load(&mut db, &items);
+
+    let mut by_double: Vec<&Item> = items.iter().filter(|item| item.n.is_some()).collect();
+    by_double.sort_by_key(|item| (-item.n.unwrap() * 2, item.id));
+    let expected: Vec<i64> = by_double.iter().map(|item| item.id).collect();
+
+    let sql = "SELECT id, n * 2 AS double FROM data WHERE n IS NOT NULL";
+    assert_eq!(
+        first_column(&mut db, &format!("{sql} ORDER BY double DESC, id")),
+        expected
+    );
+    assert_eq!(
+        first_column(&mut db, &format!("{sql} ORDER BY n * 2 DESC, 1")),
+        expected
+    );
+    assert_eq!(
+        first_column(&mut db, &format!("{sql} ORDER BY 2 DESC, id ASC")),
+        expected
+    );
+}
+
+#[test]
+fn limit_edges_with_and_without_order_by() {
+    let temp = TempDir::new();
+    let mut db = Database::create(temp.db()).unwrap();
+    let items = dataset(30);
+    load(&mut db, &items);
+
+    let all = ids(&items);
+    assert!(first_column(&mut db, "SELECT id FROM data LIMIT 0").is_empty());
+    assert!(first_column(&mut db, "SELECT id FROM data ORDER BY n LIMIT 0").is_empty());
+    assert_eq!(first_column(&mut db, "SELECT id FROM data LIMIT 1000"), all);
+    assert_eq!(
+        first_column(&mut db, "SELECT id FROM data LIMIT 5"),
+        all[..5]
+    );
+    assert_eq!(
+        first_column(&mut db, "SELECT id FROM data ORDER BY id DESC LIMIT 1000").len(),
+        30
+    );
+    assert!(first_column(&mut db, "SELECT id FROM data LIMIT 5 OFFSET 30").is_empty());
+    assert!(
+        first_column(
+            &mut db,
+            "SELECT id FROM data WHERE id > 99 ORDER BY n LIMIT 3"
+        )
+        .is_empty()
+    );
+}
+
+#[test]
+fn sorted_rows_survive_close_and_reopen_and_feed_insert_select() {
+    let temp = TempDir::new();
+    let items = dataset(60);
+    {
+        let mut db = Database::create(temp.db()).unwrap();
+        load(&mut db, &items);
+        db.execute_sql("CREATE TABLE top (id INTEGER, t TEXT)")
+            .unwrap();
+        db.execute_sql("INSERT INTO top SELECT id, t FROM data ORDER BY t DESC, id LIMIT 10")
+            .unwrap();
+    }
+    let mut db = Database::open(temp.db()).unwrap();
+    let sorted = reference_sort(&items, &[(Col::T, true), (Col::Id, false)]);
+    let expected: Vec<i64> = ids(&sorted).into_iter().take(10).collect();
+    assert_eq!(first_column(&mut db, "SELECT id FROM top"), expected);
+    assert_eq!(
+        first_column(&mut db, "SELECT id FROM top ORDER BY id LIMIT 3").len(),
+        3
+    );
+}
+
+#[test]
+fn bad_limits_and_unknown_order_columns_are_errors() {
+    let temp = TempDir::new();
+    let mut db = Database::create(temp.db()).unwrap();
+    load(&mut db, &dataset(5));
+    for sql in [
+        "SELECT id FROM data LIMIT -1",
+        "SELECT id FROM data LIMIT 2.5",
+        "SELECT id FROM data LIMIT NULL",
+        "SELECT id FROM data OFFSET -3",
+        "SELECT id FROM data ORDER BY missing",
+        "SELECT id FROM data ORDER BY 9",
+        "SELECT id FROM data ORDER BY 0",
+    ] {
+        assert!(db.query(sql).is_err(), "{sql}");
+    }
+}
