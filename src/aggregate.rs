@@ -39,6 +39,8 @@ pub enum Kind {
     CountStar,
     /// `COUNT(expr)`: the rows where `expr` is not `NULL`.
     Count,
+    Sum,
+    Avg,
     Min,
     Max,
 }
@@ -86,6 +88,8 @@ impl Call {
         }
         let kind = match name.as_str() {
             "COUNT" => Kind::Count,
+            "SUM" => Kind::Sum,
+            "AVG" => Kind::Avg,
             "MIN" => Kind::Min,
             "MAX" => Kind::Max,
             _ => return Err(EngineError::Invalid(format!("{name} is not an aggregate"))),
@@ -98,32 +102,97 @@ impl Call {
     }
 }
 
+/// Sums of the numbers seen so far. Integers add exactly while they fit in
+/// an `i64`; `int_as_real` keeps a float copy for when they stop fitting.
+#[derive(Debug, Clone, PartialEq)]
+struct Total {
+    count: i64,
+    int: Option<i64>,
+    int_as_real: f64,
+    real: f64,
+    saw_real: bool,
+}
+
+impl Total {
+    fn new() -> Total {
+        Total {
+            count: 0,
+            int: Some(0),
+            int_as_real: 0.0,
+            real: 0.0,
+            saw_real: false,
+        }
+    }
+
+    fn add(&mut self, name: &str, value: &Value) -> Result<(), EvalError> {
+        match value {
+            Value::Integer(n) => {
+                self.int = self.int.and_then(|sum| sum.checked_add(*n));
+                self.int_as_real += *n as f64;
+            }
+            Value::Real(r) => {
+                self.real += r;
+                self.saw_real = true;
+            }
+            other => {
+                return Err(EvalError::TypeMismatch(format!(
+                    "{name} needs numbers, found {}",
+                    other.column_type().map_or("NULL", |kind| kind.name())
+                )));
+            }
+        }
+        self.count += 1;
+        Ok(())
+    }
+
+    fn as_real(&self) -> f64 {
+        self.int.map_or(self.int_as_real, |sum| sum as f64) + self.real
+    }
+}
+
 /// The running result of one aggregate over one group.
 #[derive(Debug, Clone, PartialEq)]
-pub enum Accumulator {
+pub struct Accumulator {
+    kind: Kind,
+    state: State,
+}
+
+#[derive(Debug, Clone, PartialEq)]
+enum State {
     Count(i64),
+    Total(Total),
     /// The smallest or largest value so far, and which one is wanted.
     Extreme(Option<Value>, Ordering),
 }
 
 impl Accumulator {
     pub fn new(call: &Call) -> Accumulator {
-        match call.kind {
-            Kind::CountStar | Kind::Count => Accumulator::Count(0),
-            Kind::Min => Accumulator::Extreme(None, Ordering::Less),
-            Kind::Max => Accumulator::Extreme(None, Ordering::Greater),
+        let state = match call.kind {
+            Kind::CountStar | Kind::Count => State::Count(0),
+            Kind::Sum | Kind::Avg => State::Total(Total::new()),
+            Kind::Min => State::Extreme(None, Ordering::Less),
+            Kind::Max => State::Extreme(None, Ordering::Greater),
+        };
+        Accumulator {
+            kind: call.kind,
+            state,
         }
     }
 
     /// Fold in the value of the call's argument for one row. `NULL` is
     /// ignored by everything except `COUNT(*)`, which counts the row anyway.
-    pub fn add(&mut self, kind: Kind, value: &Value) {
-        if value.is_null() && kind != Kind::CountStar {
-            return;
+    /// `SUM` and `AVG` refuse text and blobs.
+    pub fn add(&mut self, value: &Value) -> Result<(), EvalError> {
+        if value.is_null() && self.kind != Kind::CountStar {
+            return Ok(());
         }
-        match self {
-            Accumulator::Count(count) => *count += 1,
-            Accumulator::Extreme(best, wanted) => {
+        match &mut self.state {
+            State::Count(count) => *count += 1,
+            State::Total(total) => {
+                let name = if self.kind == Kind::Sum { "SUM" } else { "AVG" };
+                total.add(name, value)?;
+            }
+            State::Extreme(best, wanted) => {
                 if best
                     .as_ref()
                     .is_none_or(|best| value.compare(best) == *wanted)
@@ -132,14 +201,23 @@ impl Accumulator {
                 }
             }
         }
+        Ok(())
     }
 
-    /// The result for the rows added so far.
-    pub fn finish(self) -> Value {
-        match self {
-            Accumulator::Count(count) => Value::Integer(count),
-            Accumulator::Extreme(best, _) => best.unwrap_or(Value::Null),
-        }
+    /// The result for the rows added so far. `SUM` stays an integer unless
+    /// a real was added, and fails if the integers overflow. `AVG` is
+    /// always a real.
+    pub fn finish(self) -> Result<Value, EvalError> {
+        Ok(match self.state {
+            State::Count(count) => Value::Integer(count),
+            State::Extreme(best, _) => best.unwrap_or(Value::Null),
+            State::Total(total) if total.count == 0 => Value::Null,
+            State::Total(total) if self.kind == Kind::Avg => {
+                Value::Real(total.as_real() / total.count as f64)
+            }
+            State::Total(total) if total.saw_real => Value::Real(total.as_real()),
+            State::Total(total) => Value::Integer(total.int.ok_or(EvalError::Overflow)?),
+        })
     }
 }
 
@@ -156,13 +234,16 @@ mod tests {
         Call::from_expr(&expr(sql)).unwrap()
     }
 
-    fn fold(sql: &str, values: &[Value]) -> Value {
-        let call = call(sql);
-        let mut acc = Accumulator::new(&call);
+    fn try_fold(sql: &str, values: &[Value]) -> Result<Value, EvalError> {
+        let mut acc = Accumulator::new(&call(sql));
         for value in values {
-            acc.add(call.kind, value);
+            acc.add(value)?;
         }
         acc.finish()
+    }
+
+    fn fold(sql: &str, values: &[Value]) -> Value {
+        try_fold(sql, values).unwrap()
     }
 
     fn int(n: i64) -> Value {
@@ -204,13 +285,21 @@ mod tests {
         let count = call("count(x + 1)");
         assert_eq!(count.kind, Kind::Count);
         assert_eq!(count.arg, Some(expr("x + 1")));
+        assert_eq!(call("sum(x)").kind, Kind::Sum);
+        assert_eq!(call("Avg(x)").kind, Kind::Avg);
         assert_eq!(call("Min(x)").kind, Kind::Min);
         assert_eq!(call("MAX(x)").kind, Kind::Max);
     }
 
     #[test]
     fn malformed_calls_are_refused() {
-        for sql in ["min(*)", "count(distinct *)", "count()", "max(a, b)"] {
+        for sql in [
+            "min(*)",
+            "sum(*)",
+            "count(distinct *)",
+            "count()",
+            "avg(a, b)",
+        ] {
             assert!(
                 matches!(Call::from_expr(&expr(sql)), Err(EngineError::Invalid(_))),
                 "{sql}"
@@ -249,5 +338,69 @@ mod tests {
     fn min_and_max_are_null_without_values() {
         assert_eq!(fold("min(x)", &[]), Value::Null);
         assert_eq!(fold("max(x)", &[Value::Null, Value::Null]), Value::Null);
+    }
+
+    #[test]
+    fn sum_of_integers_is_an_integer() {
+        let values = [int(4), Value::Null, int(-1), int(10)];
+        assert_eq!(fold("sum(x)", &values), int(13));
+    }
+
+    #[test]
+    fn sum_with_a_real_is_a_real() {
+        let values = [int(1), Value::Real(0.5), Value::Null, int(2)];
+        assert_eq!(fold("sum(x)", &values), Value::Real(3.5));
+        assert_eq!(fold("sum(x)", &[Value::Real(1.5)]), Value::Real(1.5));
+    }
+
+    #[test]
+    fn sum_and_avg_are_null_without_values() {
+        assert_eq!(fold("sum(x)", &[]), Value::Null);
+        assert_eq!(fold("sum(x)", &[Value::Null, Value::Null]), Value::Null);
+        assert_eq!(fold("avg(x)", &[]), Value::Null);
+        assert_eq!(fold("avg(x)", &[Value::Null]), Value::Null);
+    }
+
+    #[test]
+    fn sum_cancels_to_zero_rather_than_null() {
+        assert_eq!(fold("sum(x)", &[int(3), int(-3)]), int(0));
+    }
+
+    #[test]
+    fn avg_divides_by_the_non_null_count() {
+        let values = [int(1), Value::Null, int(2), int(4), Value::Null];
+        assert_eq!(fold("avg(x)", &values), Value::Real(7.0 / 3.0));
+        assert_eq!(fold("avg(x)", &[int(5)]), Value::Real(5.0));
+        assert_eq!(
+            fold("avg(x)", &[int(1), Value::Real(2.0)]),
+            Value::Real(1.5)
+        );
+    }
+
+    #[test]
+    fn integer_sums_fail_on_overflow_but_real_sums_do_not() {
+        let big = [int(i64::MAX), int(1)];
+        assert_eq!(try_fold("sum(x)", &big), Err(EvalError::Overflow));
+        let mixed = [int(i64::MAX), int(1), Value::Real(0.0)];
+        assert_eq!(fold("sum(x)", &mixed), Value::Real(i64::MAX as f64 + 1.0));
+        assert_eq!(
+            fold("avg(x)", &big),
+            Value::Real(i64::MAX as f64 / 2.0 + 0.5)
+        );
+    }
+
+    #[test]
+    fn sum_and_avg_refuse_text_and_blobs() {
+        for sql in ["sum(x)", "avg(x)"] {
+            assert!(matches!(
+                try_fold(sql, &[int(1), text("a")]),
+                Err(EvalError::TypeMismatch(_))
+            ));
+            assert!(matches!(
+                try_fold(sql, &[Value::Blob(vec![1])]),
+                Err(EvalError::TypeMismatch(_))
+            ));
+        }
+        assert_eq!(fold("min(x)", &[text("a")]), text("a"));
     }
 }
