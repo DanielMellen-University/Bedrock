@@ -3,14 +3,20 @@
 //! A query runs as a short pipeline: the source rows, then the rows the
 //! `WHERE` clause accepts, then the select list computed for each of them.
 //! Rows are sorted as they are projected, and `OFFSET` and `LIMIT` then cut
-//! the sorted rows. Grouping will fit between the filter and the projection.
+//! the sorted rows.
+//!
+//! A query with aggregate functions, `GROUP BY` or `HAVING` takes the
+//! grouped path instead: the filtered rows are split into groups, each
+//! aggregate is folded over its group, and one output row is computed per
+//! group from the group's key columns and aggregate values.
 
 use std::cmp::Ordering;
 
 use crate::{
+    aggregate::{Accumulator, Call, contains_aggregate, find_aggregate, is_aggregate_call},
     ast::{Expr, Literal, OrderBy, Select, SelectItem},
     engine::{EngineError, QueryResult},
-    eval::{EvalError, Scope, eval, is_true, to_sql},
+    eval::{EvalError, Scope, ScopeColumn, eval, is_true, to_sql},
     table::Row,
     types::Value,
 };
@@ -35,8 +41,6 @@ impl Source {
 pub fn check_supported(select: &Select) -> Result<(), EngineError> {
     let clause = if !select.joins.is_empty() {
         "JOIN"
-    } else if !select.group_by.is_empty() || select.having.is_some() {
-        "GROUP BY"
     } else if select.distinct {
         "SELECT DISTINCT"
     } else {
@@ -48,6 +52,9 @@ pub fn check_supported(select: &Select) -> Result<(), EngineError> {
 /// Evaluate an expression once against a row of `NULL`s, so that unknown
 /// columns and unsupported functions are reported even when no rows match.
 pub fn check(expr: &Expr, scope: &Scope) -> Result<(), EngineError> {
+    if let Some(Expr::Function { name, .. }) = find_aggregate(expr) {
+        return Err(EvalError::MisusedAggregate(name.to_ascii_uppercase()).into());
+    }
     eval(expr, scope, &vec![Value::Null; scope.columns().len()])?;
     Ok(())
 }
@@ -90,6 +97,16 @@ pub struct Projection {
 
 impl Projection {
     pub fn new(items: &[SelectItem], scope: &Scope) -> Result<Projection, EngineError> {
+        let projection = Projection::expand(items, scope)?;
+        for (_, expr) in &projection.columns {
+            check(expr, scope)?;
+        }
+        Ok(projection)
+    }
+
+    /// Expand the stars in a select list and name each output column,
+    /// without checking the expressions.
+    pub fn expand(items: &[SelectItem], scope: &Scope) -> Result<Projection, EngineError> {
         let mut columns = Vec::new();
         for item in items {
             match item {
@@ -113,13 +130,17 @@ impl Projection {
                     }
                 }
                 SelectItem::Expr { expr, alias } => {
-                    check(expr, scope)?;
                     let name = alias.clone().unwrap_or_else(|| to_sql(expr));
                     columns.push((name, expr.clone()));
                 }
             }
         }
         Ok(Projection { columns })
+    }
+
+    /// The output columns, in order: each name and its expression.
+    pub fn columns(&self) -> &[(String, Expr)] {
+        &self.columns
     }
 
     /// The output column names, in order.
@@ -167,8 +188,7 @@ impl Projection {
                 .collect::<Result<Vec<_>, EngineError>>()?;
             keyed.push((values, output));
         }
-        keyed.sort_by(|a, b| compare_keys(keys, &a.0, &b.0));
-        Ok(keyed.into_iter().map(|(_, output)| output).collect())
+        Ok(sort_keyed(keys, keyed))
     }
 
     /// Turn the `ORDER BY` terms of a query into sort keys.
@@ -181,6 +201,19 @@ impl Projection {
         &self,
         order_by: &[OrderBy],
         scope: &Scope,
+    ) -> Result<Vec<SortKey>, EngineError> {
+        self.sort_keys_with(order_by, |expr| {
+            check(expr, scope)?;
+            Ok(KeySource::Expr(expr.clone()))
+        })
+    }
+
+    /// Like `sort_keys`, but `source_key` decides how a term that is not an
+    /// output column is evaluated.
+    pub fn sort_keys_with(
+        &self,
+        order_by: &[OrderBy],
+        mut source_key: impl FnMut(&Expr) -> Result<KeySource, EngineError>,
     ) -> Result<Vec<SortKey>, EngineError> {
         order_by
             .iter()
@@ -204,10 +237,10 @@ impl Projection {
                             .position(|(output, _)| output.eq_ignore_ascii_case(name))
                         {
                             Some(index) => KeySource::Output(index),
-                            None => self.source_key(&term.expr, scope)?,
+                            None => source_key(&term.expr)?,
                         }
                     }
-                    expr => self.source_key(expr, scope)?,
+                    expr => source_key(expr)?,
                 };
                 Ok(SortKey {
                     source,
@@ -215,11 +248,6 @@ impl Projection {
                 })
             })
             .collect()
-    }
-
-    fn source_key(&self, expr: &Expr, scope: &Scope) -> Result<KeySource, EngineError> {
-        check(expr, scope)?;
-        Ok(KeySource::Expr(expr.clone()))
     }
 }
 
@@ -280,6 +308,13 @@ pub struct SortKey {
     pub descending: bool,
 }
 
+/// Sort output rows by their sort values. Rows that tie on every key keep
+/// their order.
+fn sort_keyed(keys: &[SortKey], mut keyed: Vec<(Vec<Value>, Row)>) -> Vec<Row> {
+    keyed.sort_by(|a, b| compare_keys(keys, &a.0, &b.0));
+    keyed.into_iter().map(|(_, output)| output).collect()
+}
+
 /// Compare two rows of sort values, one value per key. Each key uses the
 /// total order of `Value::compare`, so `NULL` comes first when ascending and
 /// last when descending. Rows that tie on every key compare equal.
@@ -298,8 +333,307 @@ pub fn compare_keys(keys: &[SortKey], a: &[Value], b: &[Value]) -> Ordering {
     Ordering::Equal
 }
 
+/// Whether a query folds its rows into groups: it has an aggregate in its
+/// select list or `ORDER BY`, or it has `GROUP BY` or `HAVING`.
+pub fn is_grouped(select: &Select) -> bool {
+    !select.group_by.is_empty()
+        || select.having.is_some()
+        || select
+            .items
+            .iter()
+            .any(|item| matches!(item, SelectItem::Expr { expr, .. } if contains_aggregate(expr)))
+        || select
+            .order_by
+            .iter()
+            .any(|term| contains_aggregate(&term.expr))
+}
+
+/// The scope table that names aggregate results in a group's row.
+const AGGREGATE_TABLE: &str = "$aggregate";
+
+/// A source column written the way the scope names it, so that two spellings
+/// of one column compare equal. A bare name that is not a column may be a
+/// select-list alias; `aliases` holds those. Function names become upper case.
+fn canonical(expr: &Expr, scope: &Scope, aliases: &[(String, Expr)]) -> Result<Expr, EngineError> {
+    match expr {
+        Expr::Column { table, name } => match scope.resolve(table.as_deref(), name) {
+            Ok(index) => {
+                let column = &scope.columns()[index];
+                Ok(Expr::Column {
+                    table: Some(column.table.clone()),
+                    name: column.name.clone(),
+                })
+            }
+            Err(EvalError::NoSuchColumn(missing)) if table.is_none() => {
+                match aliases
+                    .iter()
+                    .find(|(alias, _)| alias.eq_ignore_ascii_case(name))
+                {
+                    Some((_, target)) => canonical(target, scope, &[]),
+                    None => Err(EvalError::NoSuchColumn(missing).into()),
+                }
+            }
+            Err(error) => Err(error.into()),
+        },
+        _ => match expr.map_children(&mut |child| canonical(child, scope, aliases))? {
+            Expr::Function {
+                name,
+                args,
+                distinct,
+                star,
+            } => Ok(Expr::Function {
+                name: name.to_ascii_uppercase(),
+                args,
+                distinct,
+                star,
+            }),
+            other => Ok(other),
+        },
+    }
+}
+
+/// The part of a grouped query that does not depend on the rows: the
+/// aggregate calls, and the select list, `HAVING` and `ORDER BY` rewritten
+/// to read aggregate results from extra columns of a group's row.
+struct GroupPlan {
+    calls: Vec<Call>,
+    having: Option<Expr>,
+    /// The source columns, then one column per aggregate call.
+    scope: Scope,
+    outputs: Vec<Expr>,
+    order: Vec<SortKey>,
+}
+
+/// Collects the aggregate calls of a query while rewriting its expressions.
+struct Rewriter<'a> {
+    keys: &'a [Expr],
+    calls: Vec<Call>,
+}
+
+impl Rewriter<'_> {
+    /// Replace each aggregate call with a reference to its result column.
+    /// Outside aggregates, a source column is only allowed where it is part
+    /// of a grouping expression.
+    fn rewrite(&mut self, expr: &Expr) -> Result<Expr, EngineError> {
+        if self.keys.contains(expr) {
+            return Ok(expr.clone());
+        }
+        if is_aggregate_call(expr) {
+            let call = Call::from_expr(expr)?;
+            let index = match self.calls.iter().position(|known| *known == call) {
+                Some(index) => index,
+                None => {
+                    self.calls.push(call);
+                    self.calls.len() - 1
+                }
+            };
+            return Ok(Expr::Column {
+                table: Some(AGGREGATE_TABLE.to_string()),
+                name: index.to_string(),
+            });
+        }
+        if let Expr::Column { name, .. } = expr {
+            return Err(EngineError::Invalid(format!(
+                "column {name} must appear in the GROUP BY clause or be used in an aggregate function"
+            )));
+        }
+        expr.map_children(&mut |child| self.rewrite(child))
+    }
+}
+
+impl GroupPlan {
+    fn new(
+        select: &Select,
+        projection: &Projection,
+        scope: &Scope,
+        keys: &[Expr],
+    ) -> Result<GroupPlan, EngineError> {
+        let aliases = projection.columns();
+        let mut rewriter = Rewriter {
+            keys,
+            calls: Vec::new(),
+        };
+        let mut rewrite = |expr: &Expr| -> Result<Expr, EngineError> {
+            rewriter.rewrite(&canonical(expr, scope, aliases)?)
+        };
+        let outputs = aliases
+            .iter()
+            .map(|(_, expr)| rewrite(expr))
+            .collect::<Result<Vec<_>, _>>()?;
+        let having = select.having.as_ref().map(&mut rewrite).transpose()?;
+        let order = projection
+            .sort_keys_with(&select.order_by, |expr| Ok(KeySource::Expr(rewrite(expr)?)))?;
+        let calls = rewriter.calls;
+        let extra = (0..calls.len()).map(|index| ScopeColumn {
+            table: AGGREGATE_TABLE.to_string(),
+            name: index.to_string(),
+        });
+        let scope = scope.extended(extra);
+        let sort_exprs = order.iter().filter_map(|key| match &key.source {
+            KeySource::Expr(expr) => Some(expr),
+            KeySource::Output(_) => None,
+        });
+        for expr in outputs.iter().chain(&having).chain(sort_exprs) {
+            check(expr, &scope)?;
+        }
+        Ok(GroupPlan {
+            calls,
+            having,
+            scope,
+            outputs,
+            order,
+        })
+    }
+
+    /// Fold every aggregate over one group of source rows.
+    fn aggregate(&self, source: &Scope, group: &[Row]) -> Result<Vec<Value>, EngineError> {
+        let mut accumulators: Vec<Accumulator> = self.calls.iter().map(Accumulator::new).collect();
+        for row in group {
+            for (call, accumulator) in self.calls.iter().zip(&mut accumulators) {
+                let value = match &call.arg {
+                    Some(arg) => eval(arg, source, row)?,
+                    None => Value::Null,
+                };
+                accumulator.add(&value)?;
+            }
+        }
+        accumulators
+            .into_iter()
+            .map(|accumulator| Ok(accumulator.finish()?))
+            .collect()
+    }
+
+    /// The output row and sort values for one group, or `None` when
+    /// `HAVING` rejects the group.
+    fn row_for(
+        &self,
+        source: &Scope,
+        group: &[Row],
+    ) -> Result<Option<(Vec<Value>, Row)>, EngineError> {
+        let mut row = match group.first() {
+            Some(first) => first.clone(),
+            None => vec![Value::Null; source.columns().len()],
+        };
+        row.extend(self.aggregate(source, group)?);
+        if let Some(having) = &self.having
+            && !is_true(having, &self.scope, &row)?
+        {
+            return Ok(None);
+        }
+        let output = self
+            .outputs
+            .iter()
+            .map(|expr| Ok(eval(expr, &self.scope, &row)?))
+            .collect::<Result<Row, EngineError>>()?;
+        let sort = self
+            .order
+            .iter()
+            .map(|key| match &key.source {
+                KeySource::Output(index) => Ok(output[*index].clone()),
+                KeySource::Expr(expr) => Ok(eval(expr, &self.scope, &row)?),
+            })
+            .collect::<Result<Vec<_>, EngineError>>()?;
+        Ok(Some((sort, output)))
+    }
+}
+
+/// The grouping expressions of a query, in canonical form. A term may be
+/// the 1-based position of an output column or a select-list alias.
+fn group_keys(
+    select: &Select,
+    projection: &Projection,
+    scope: &Scope,
+) -> Result<Vec<Expr>, EngineError> {
+    let outputs = projection.columns();
+    select
+        .group_by
+        .iter()
+        .map(|term| {
+            let term = match term {
+                Expr::Literal(Literal::Integer(position)) => {
+                    let index = usize::try_from(*position)
+                        .ok()
+                        .and_then(|position| position.checked_sub(1))
+                        .filter(|index| *index < outputs.len());
+                    let index = index.ok_or_else(|| {
+                        EngineError::Invalid(format!(
+                            "GROUP BY position {position} is not in the select list"
+                        ))
+                    })?;
+                    &outputs[index].1
+                }
+                term => term,
+            };
+            let key = canonical(term, scope, outputs)?;
+            check(&key, scope)?;
+            Ok(key)
+        })
+        .collect()
+}
+
+/// Compare two rows of group key values, one value per key.
+fn compare_values(a: &[Value], b: &[Value]) -> Ordering {
+    a.iter()
+        .zip(b)
+        .map(|(left, right)| left.compare(right))
+        .find(|order| *order != Ordering::Equal)
+        .unwrap_or(Ordering::Equal)
+}
+
+/// Split rows into groups of equal key values. `NULL` keys are equal to each
+/// other. Groups come out in key order and keep their rows in source order.
+/// With no keys the rows form one group, even when there are none.
+fn split_groups(
+    keys: &[Expr],
+    scope: &Scope,
+    rows: Vec<Row>,
+) -> Result<Vec<Vec<Row>>, EngineError> {
+    if keys.is_empty() {
+        return Ok(vec![rows]);
+    }
+    let mut keyed = rows
+        .into_iter()
+        .map(|row| {
+            let key = keys
+                .iter()
+                .map(|key| Ok(eval(key, scope, &row)?))
+                .collect::<Result<Vec<_>, EngineError>>()?;
+            Ok((key, row))
+        })
+        .collect::<Result<Vec<_>, EngineError>>()?;
+    keyed.sort_by(|a, b| compare_values(&a.0, &b.0));
+    let mut groups: Vec<(Vec<Value>, Vec<Row>)> = Vec::new();
+    for (key, row) in keyed {
+        match groups.last_mut() {
+            Some((last, rows)) if compare_values(last, &key) == Ordering::Equal => rows.push(row),
+            _ => groups.push((key, vec![row])),
+        }
+    }
+    Ok(groups.into_iter().map(|(_, rows)| rows).collect())
+}
+
+fn run_grouped(select: &Select, source: Source) -> Result<QueryResult, EngineError> {
+    let projection = Projection::expand(&select.items, &source.scope)?;
+    let keys = group_keys(select, &projection, &source.scope)?;
+    let plan = GroupPlan::new(select, &projection, &source.scope, &keys)?;
+    let window = Window::new(select)?;
+    let rows = filter(select.where_clause.as_ref(), &source.scope, source.rows)?;
+    let mut keyed = Vec::new();
+    for group in split_groups(&keys, &source.scope, rows)? {
+        keyed.extend(plan.row_for(&source.scope, &group)?);
+    }
+    let rows = sort_keyed(&plan.order, keyed);
+    Ok(QueryResult {
+        columns: projection.names(),
+        rows: window.apply(rows),
+    })
+}
+
 /// Run a supported `SELECT` over its source rows.
 pub fn run(select: &Select, source: Source) -> Result<QueryResult, EngineError> {
+    if is_grouped(select) {
+        return run_grouped(select, source);
+    }
     let projection = Projection::new(&select.items, &source.scope)?;
     let keys = projection.sort_keys(&select.order_by, &source.scope)?;
     let window = Window::new(select)?;
@@ -580,5 +914,354 @@ mod tests {
     fn no_order_by_keeps_source_order() {
         let rows = sorted("SELECT id FROM t", &people());
         assert_eq!(ids(&rows), [1, 2, 3, 4]);
+    }
+
+    fn real(n: f64) -> Value {
+        Value::Real(n)
+    }
+
+    fn run_on(sql: &str, rows: Vec<Row>) -> Result<QueryResult, EngineError> {
+        let source = Source {
+            scope: Scope::for_table("t", ["id", "g", "x"]),
+            rows,
+        };
+        run(&select(sql), source)
+    }
+
+    /// Ids 1 to 5 with a group name and a nullable number.
+    fn scores() -> Vec<Row> {
+        vec![
+            vec![int(1), text("a"), int(10)],
+            vec![int(2), text("a"), Value::Null],
+            vec![int(3), text("b"), int(5)],
+            vec![int(4), text("b"), int(7)],
+            vec![int(5), Value::Null, Value::Null],
+        ]
+    }
+
+    fn only_row(sql: &str, rows: Vec<Row>) -> Row {
+        let mut result = run_on(sql, rows).unwrap().rows;
+        assert_eq!(result.len(), 1, "{sql}");
+        result.remove(0)
+    }
+
+    #[test]
+    fn whole_table_aggregates_give_one_row() {
+        let row = only_row(
+            "SELECT COUNT(*), COUNT(x), SUM(x), AVG(x), MIN(x), MAX(x) FROM t",
+            scores(),
+        );
+        assert_eq!(
+            row,
+            [int(5), int(3), int(22), real(22.0 / 3.0), int(5), int(10)]
+        );
+    }
+
+    #[test]
+    fn whole_table_aggregates_over_no_rows() {
+        let row = only_row(
+            "SELECT COUNT(*), COUNT(x), SUM(x), AVG(x), MIN(x), MAX(x) FROM t",
+            Vec::new(),
+        );
+        let null = Value::Null;
+        assert_eq!(
+            row,
+            [
+                int(0),
+                int(0),
+                null.clone(),
+                null.clone(),
+                null.clone(),
+                null
+            ]
+        );
+        let filtered = only_row("SELECT COUNT(*), SUM(x) FROM t WHERE id > 99", scores());
+        assert_eq!(filtered, [int(0), Value::Null]);
+    }
+
+    #[test]
+    fn all_null_columns_aggregate_to_null_and_zero() {
+        let rows = vec![
+            vec![int(1), Value::Null, Value::Null],
+            vec![int(2), Value::Null, Value::Null],
+        ];
+        let row = only_row(
+            "SELECT COUNT(*), COUNT(x), SUM(x), AVG(x), MIN(x), MAX(x) FROM t",
+            rows,
+        );
+        let null = Value::Null;
+        assert_eq!(
+            row,
+            [
+                int(2),
+                int(0),
+                null.clone(),
+                null.clone(),
+                null.clone(),
+                null
+            ]
+        );
+    }
+
+    #[test]
+    fn aggregates_read_the_rows_where_accepts() {
+        let row = only_row("SELECT COUNT(*), SUM(x) FROM t WHERE g = 'b'", scores());
+        assert_eq!(row, [int(2), int(12)]);
+    }
+
+    #[test]
+    fn aggregates_combine_with_arithmetic_and_constants() {
+        let row = only_row(
+            "SELECT SUM(x) / COUNT(x), COUNT(*) + 1, 'n=' || COUNT(*), SUM(x + id) FROM t",
+            scores(),
+        );
+        assert_eq!(row, [int(7), int(6), text("n=5"), int(30)]);
+    }
+
+    #[test]
+    fn repeated_aggregates_and_distinct_calls_work() {
+        let rows = vec![
+            vec![int(1), text("a"), int(2)],
+            vec![int(2), text("a"), int(2)],
+            vec![int(3), text("a"), int(3)],
+        ];
+        let row = only_row(
+            "SELECT COUNT(DISTINCT x), COUNT(x), SUM(DISTINCT x), SUM(x), count(x) FROM t",
+            rows,
+        );
+        assert_eq!(row, [int(2), int(3), int(5), int(7), int(3)]);
+    }
+
+    #[test]
+    fn aggregates_work_without_a_table() {
+        let result = run(&select("SELECT COUNT(*), MAX(2 + 3)"), Source::no_table()).unwrap();
+        assert_eq!(result.rows, [vec![int(1), int(5)]]);
+    }
+
+    #[test]
+    fn result_columns_are_named_by_alias_or_call() {
+        let result = run_on("SELECT COUNT(*) AS n, sum(x) FROM t", scores()).unwrap();
+        assert_eq!(result.columns, ["n", "sum(x)"]);
+    }
+
+    #[test]
+    fn order_by_and_limit_apply_to_the_aggregate_row() {
+        let rows = |sql| run_on(sql, scores()).unwrap().rows;
+        assert_eq!(
+            rows("SELECT COUNT(*) FROM t ORDER BY COUNT(*) LIMIT 1").len(),
+            1
+        );
+        assert!(rows("SELECT COUNT(*) FROM t LIMIT 0").is_empty());
+        assert!(rows("SELECT COUNT(*) FROM t OFFSET 1").is_empty());
+    }
+
+    #[test]
+    fn misused_aggregates_are_refused() {
+        for sql in [
+            "SELECT id FROM t WHERE COUNT(*) > 1",
+            "SELECT SUM(COUNT(x)) FROM t",
+            "SELECT MAX(x + MIN(id)) FROM t",
+            "SELECT COUNT(*) FROM t WHERE false AND SUM(x) > 0",
+        ] {
+            assert!(
+                matches!(
+                    run_on(sql, Vec::new()),
+                    Err(EngineError::Eval(EvalError::MisusedAggregate(_)))
+                ),
+                "{sql}"
+            );
+        }
+    }
+
+    #[test]
+    fn plain_columns_next_to_aggregates_need_grouping() {
+        for sql in [
+            "SELECT id, COUNT(*) FROM t",
+            "SELECT COUNT(*) + id FROM t",
+            "SELECT COUNT(*) FROM t ORDER BY id",
+            "SELECT * , COUNT(*) FROM t",
+        ] {
+            assert!(
+                matches!(run_on(sql, Vec::new()), Err(EngineError::Invalid(_))),
+                "{sql}"
+            );
+        }
+    }
+
+    #[test]
+    fn bad_aggregate_arguments_are_reported_even_without_rows() {
+        assert!(matches!(
+            run_on("SELECT SUM(nope) FROM t", Vec::new()),
+            Err(EngineError::Eval(EvalError::NoSuchColumn(_)))
+        ));
+        assert!(matches!(
+            run_on("SELECT SUM(*) FROM t", Vec::new()),
+            Err(EngineError::Invalid(_))
+        ));
+        assert!(matches!(
+            run_on("SELECT SUM(g) FROM t", scores()),
+            Err(EngineError::Eval(EvalError::TypeMismatch(_)))
+        ));
+    }
+
+    fn all(sql: &str) -> Vec<Row> {
+        run_on(sql, scores()).unwrap().rows
+    }
+
+    #[test]
+    fn group_by_gives_one_row_per_key_in_key_order() {
+        let rows =
+            all("SELECT g, COUNT(*), COUNT(x), SUM(x), AVG(x), MIN(x), MAX(x) FROM t GROUP BY g");
+        assert_eq!(
+            rows,
+            [
+                vec![
+                    Value::Null,
+                    int(1),
+                    int(0),
+                    Value::Null,
+                    Value::Null,
+                    Value::Null,
+                    Value::Null
+                ],
+                vec![
+                    text("a"),
+                    int(2),
+                    int(1),
+                    int(10),
+                    real(10.0),
+                    int(10),
+                    int(10)
+                ],
+                vec![
+                    text("b"),
+                    int(2),
+                    int(2),
+                    int(12),
+                    real(6.0),
+                    int(5),
+                    int(7)
+                ],
+            ]
+        );
+    }
+
+    #[test]
+    fn null_keys_share_one_group() {
+        let mut rows = scores();
+        rows.push(vec![int(6), Value::Null, int(1)]);
+        let result = run_on("SELECT g, COUNT(*) FROM t GROUP BY g", rows)
+            .unwrap()
+            .rows;
+        assert_eq!(result[0], [Value::Null, int(2)]);
+        assert_eq!(result.len(), 3);
+    }
+
+    #[test]
+    fn group_by_over_no_rows_gives_no_rows() {
+        let result = run_on("SELECT g, COUNT(*) FROM t GROUP BY g", Vec::new()).unwrap();
+        assert_eq!(result.columns, ["g", "COUNT(*)"]);
+        assert!(result.rows.is_empty());
+        assert!(all("SELECT g, COUNT(*) FROM t WHERE id > 99 GROUP BY g").is_empty());
+    }
+
+    #[test]
+    fn having_keeps_the_groups_it_accepts() {
+        let rows = all("SELECT g, SUM(x) FROM t GROUP BY g HAVING COUNT(x) > 1");
+        assert_eq!(rows, [vec![text("b"), int(12)]]);
+        let rows = all("SELECT g FROM t GROUP BY g HAVING g IS NOT NULL AND MAX(x) >= 10");
+        assert_eq!(rows, [vec![text("a")]]);
+    }
+
+    #[test]
+    fn having_without_group_by_treats_the_table_as_one_group() {
+        assert_eq!(
+            all("SELECT COUNT(*) FROM t HAVING COUNT(*) > 4"),
+            [vec![int(5)]]
+        );
+        assert!(all("SELECT COUNT(*) FROM t HAVING COUNT(*) > 5").is_empty());
+    }
+
+    #[test]
+    fn group_by_accepts_expressions_aliases_and_positions() {
+        let by_expr = all("SELECT id % 2, COUNT(*) FROM t GROUP BY id % 2");
+        assert_eq!(by_expr, [vec![int(0), int(2)], vec![int(1), int(3)]]);
+        let by_alias = all("SELECT id % 2 AS odd, COUNT(*) FROM t GROUP BY odd");
+        assert_eq!(by_alias, by_expr);
+        let by_position = all("SELECT id % 2, COUNT(*) FROM t GROUP BY 1");
+        assert_eq!(by_position, by_expr);
+    }
+
+    #[test]
+    fn group_by_several_keys() {
+        let rows = vec![
+            vec![int(1), text("a"), int(1)],
+            vec![int(2), text("a"), int(2)],
+            vec![int(3), text("a"), int(1)],
+            vec![int(4), text("b"), int(1)],
+        ];
+        let result = run_on("SELECT g, x, COUNT(*) FROM t GROUP BY g, x", rows)
+            .unwrap()
+            .rows;
+        assert_eq!(
+            result,
+            [
+                vec![text("a"), int(1), int(2)],
+                vec![text("a"), int(2), int(1)],
+                vec![text("b"), int(1), int(1)],
+            ]
+        );
+    }
+
+    #[test]
+    fn grouped_rows_order_and_cut_by_aggregates() {
+        let rows = all(
+            "SELECT g, COUNT(x) AS n FROM t WHERE g IS NOT NULL GROUP BY g ORDER BY n DESC, g DESC LIMIT 1",
+        );
+        assert_eq!(rows, [vec![text("b"), int(2)]]);
+        let rows = all("SELECT g FROM t GROUP BY g ORDER BY SUM(x) DESC");
+        assert_eq!(rows, [vec![text("b")], vec![text("a")], vec![Value::Null]]);
+        let rows = all("SELECT g FROM t GROUP BY g ORDER BY g LIMIT 1 OFFSET 1");
+        assert_eq!(rows, [vec![text("a")]]);
+    }
+
+    #[test]
+    fn grouped_expressions_mix_keys_and_aggregates() {
+        let rows =
+            all("SELECT g || '!', SUM(x) / COUNT(x), COUNT(*) + 1 FROM t WHERE g = 'b' GROUP BY g");
+        assert_eq!(rows, [vec![text("b!"), int(6), int(3)]]);
+    }
+
+    #[test]
+    fn grouping_errors_are_reported() {
+        for sql in [
+            "SELECT g, x FROM t GROUP BY g",
+            "SELECT g FROM t GROUP BY g HAVING x > 1",
+            "SELECT g FROM t GROUP BY g ORDER BY x",
+            "SELECT * FROM t GROUP BY g",
+            "SELECT g FROM t GROUP BY 4",
+            "SELECT g FROM t GROUP BY 0",
+        ] {
+            assert!(
+                matches!(run_on(sql, scores()), Err(EngineError::Invalid(_))),
+                "{sql}"
+            );
+        }
+        for sql in [
+            "SELECT g FROM t GROUP BY COUNT(*)",
+            "SELECT COUNT(*) AS n FROM t GROUP BY n",
+        ] {
+            assert!(
+                matches!(
+                    run_on(sql, scores()),
+                    Err(EngineError::Eval(EvalError::MisusedAggregate(_)))
+                ),
+                "{sql}"
+            );
+        }
+        assert!(matches!(
+            run_on("SELECT g FROM t GROUP BY nope", Vec::new()),
+            Err(EngineError::Eval(EvalError::NoSuchColumn(_)))
+        ));
     }
 }

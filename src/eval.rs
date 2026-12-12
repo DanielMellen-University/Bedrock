@@ -8,6 +8,7 @@
 use std::{cmp::Ordering, fmt};
 
 use crate::{
+    aggregate::is_aggregate_name,
     ast::{BinaryOp, Expr, Literal, UnaryOp},
     types::Value,
 };
@@ -21,6 +22,9 @@ pub enum EvalError {
     TypeMismatch(String),
     /// Integer arithmetic went past the range of `i64`.
     Overflow,
+    /// An aggregate function was used where one value per row is needed,
+    /// such as in `WHERE` or inside another aggregate.
+    MisusedAggregate(String),
     /// Valid SQL that the engine does not run yet.
     Unsupported(String),
 }
@@ -32,6 +36,9 @@ impl fmt::Display for EvalError {
             EvalError::AmbiguousColumn(name) => write!(f, "ambiguous column name: {name}"),
             EvalError::TypeMismatch(reason) => write!(f, "type mismatch: {reason}"),
             EvalError::Overflow => f.write_str("integer overflow"),
+            EvalError::MisusedAggregate(name) => {
+                write!(f, "misuse of aggregate function {name}()")
+            }
             EvalError::Unsupported(what) => write!(f, "{what} is not supported yet"),
         }
     }
@@ -71,6 +78,13 @@ impl Scope {
                 })
                 .collect(),
         }
+    }
+
+    /// This scope with more columns after the existing ones.
+    pub fn extended(&self, extra: impl IntoIterator<Item = ScopeColumn>) -> Scope {
+        let mut columns = self.columns.clone();
+        columns.extend(extra);
+        Scope { columns }
     }
 
     pub fn columns(&self) -> &[ScopeColumn] {
@@ -126,6 +140,9 @@ pub fn eval(expr: &Expr, scope: &Scope, row: &[Value]) -> Result<Value, EvalErro
         Expr::Literal(literal) => Ok(Value::from_literal(literal)),
         Expr::Column { table, name } => Ok(row[scope.resolve(table.as_deref(), name)?].clone()),
         Expr::Placeholder => Err(EvalError::Unsupported("a ? placeholder".to_string())),
+        Expr::Function { name, .. } if is_aggregate_name(name) => {
+            Err(EvalError::MisusedAggregate(name.to_ascii_uppercase()))
+        }
         Expr::Function { name, .. } => Err(EvalError::Unsupported(format!(
             "the function {}",
             name.to_ascii_uppercase()
@@ -593,8 +610,20 @@ mod tests {
 
     #[test]
     fn functions_and_placeholders_are_not_run() {
-        assert!(matches!(run("count(*)"), Err(EvalError::Unsupported(_))));
+        assert!(matches!(run("abs(id)"), Err(EvalError::Unsupported(_))));
         assert!(matches!(run("id = ?"), Err(EvalError::Unsupported(_))));
+    }
+
+    #[test]
+    fn aggregates_need_a_group_to_run_in() {
+        assert_eq!(
+            run("count(*)"),
+            Err(EvalError::MisusedAggregate("COUNT".to_string()))
+        );
+        assert_eq!(
+            run("1 + sum(id)").unwrap_err().to_string(),
+            "misuse of aggregate function SUM()"
+        );
     }
 
     #[test]
