@@ -15,6 +15,7 @@ pub mod pager;
 pub mod parser;
 pub mod query;
 pub mod recovery;
+pub mod shared;
 pub mod shell;
 pub mod table;
 pub mod types;
