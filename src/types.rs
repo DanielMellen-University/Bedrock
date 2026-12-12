@@ -1,7 +1,7 @@
 //! Column types and the values stored in rows.
 //!
-//! Bedrock has four column types: `INTEGER›, `REAL›, `TEXT› and `BLOB›. A
-//! value of any type can also be `NULL› unless its column is `NOT NULL›.
+//! Bedrock has four column types: `INTEGER`, `REAL`, `TEXT` and `BLOB`. A
+//! value of any type can also be `NULL` unless its column is `NOT NULL`.
 
 use std::{cmp::Ordering, fmt};
 
@@ -71,7 +71,7 @@ pub enum Value {
 }
 
 impl Value {
-    /// The type of the value, or `None› for `NULL›.
+    /// The type of the value, or `None` for `NULL`.
     pub fn column_type(&self) -> Option<ColumnType> {
         match self {
             Value::Null => None,
@@ -102,7 +102,7 @@ impl Value {
 /// Why a value was rejected or could not be decoded.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum TypeError {
-    /// `NULL› was given for a column that does not allow it.
+    /// `NULL` was given for a column that does not allow it.
     NullNotAllowed,
     /// The value has a different type than the column.
     Mismatch {
@@ -133,8 +133,8 @@ impl std::error::Error for TypeError {}
 impl Value {
     /// Check a value against a column and return the value to store.
     ///
-    /// An integer given to a `REAL› column is widened to a real. Every other
-    /// type difference is an error, and `NULL› is an error when `not_null› is
+    /// An integer given to a `REAL` column is widened to a real. Every other
+    /// type difference is an error, and `NULL` is an error when `not_null` is
     /// set.
     pub fn into_column(self, column_type: ColumnType, not_null: bool) -> Result<Value, TypeError> {
         match (self, column_type) {
@@ -153,7 +153,7 @@ impl Value {
 const TAG_NULL: u8 = 0;
 
 impl ColumnType {
-    /// The byte that stands for this type in stored data. Zero is `NULL›.
+    /// The byte that stands for this type in stored data. Zero is `NULL`.
     pub(crate) fn tag(self) -> u8 {
         match self {
             ColumnType::Integer => 1,
@@ -179,11 +179,11 @@ impl Value {
         self.column_type().map_or(TAG_NULL, ColumnType::tag)
     }
 
-    /// Append the stored form of the value to `out›.
+    /// Append the stored form of the value to `out`.
     ///
     /// One tag byte comes first. Integers and reals follow as 8 little-endian
     /// bytes (reals as their IEEE 754 bit pattern), and text and blobs as a
-    /// little-endian `u32› length and then the bytes.
+    /// little-endian `u32` length and then the bytes.
     pub fn encode(&self, out: &mut Vec<u8>) -> Result<(), TypeError> {
         match self {
             Value::Null => {}
@@ -212,7 +212,7 @@ impl Value {
         Ok(())
     }
 
-    /// Read one value from the start of `buf›. Returns it with the number of
+    /// Read one value from the start of `buf`. Returns it with the number of
     /// bytes it used.
     pub fn decode(buf: &[u8]) -> Result<(Value, usize), TypeError> {
         let (&tag, rest) = buf
@@ -253,7 +253,7 @@ fn fixed<const N: usize>(buf: &[u8]) -> Result<[u8; N], TypeError> {
         .ok_or(TypeError::Decode("value ends early"))
 }
 
-/// Encode a row: a little-endian `u32› value count and then each value.
+/// Encode a row: a little-endian `u32` value count and then each value.
 pub fn encode_row(values: &[Value]) -> Result<Vec<u8>, TypeError> {
     let count = u32::try_from(values.len()).map_err(|_| TypeError::TooLarge)?;
     let mut out = count.to_le_bytes().to_vec();
@@ -263,7 +263,7 @@ pub fn encode_row(values: &[Value]) -> Result<Vec<u8>, TypeError> {
     Ok(out)
 }
 
-/// Decode a row written by `encode_row›. Extra bytes after the last value are
+/// Decode a row written by `encode_row`. Extra bytes after the last value are
 /// an error.
 pub fn decode_row(buf: &[u8]) -> Result<Vec<Value>, TypeError> {
     let count = u32::from_le_bytes(fixed(buf)?);
@@ -292,10 +292,10 @@ impl Value {
 
     /// A total order over all values, for sorting and comparing keys.
     ///
-    /// `NULL› sorts first, then numbers, then text, then blobs. Integers and
+    /// `NULL` sorts first, then numbers, then text, then blobs. Integers and
     /// reals compare by numeric value, exactly, even for integers too large
-    /// for an `f64›. `NaN› sorts after every other number and equals itself,
-    /// and `-0.0› equals `0.0›. Text compares by bytes.
+    /// for an `f64`. `NaN` sorts after every other number and equals itself,
+    /// and `-0.0` equals `0.0`. Text compares by bytes.
     pub fn compare(&self, other: &Value) -> Ordering {
         match (self, other) {
             (Value::Integer(a), Value::Integer(b)) => a.cmp(b),

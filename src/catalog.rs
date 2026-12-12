@@ -2,11 +2,11 @@
 //!
 //! The catalog lives in a chain of pages that starts at page 0, so it is always
 //! found without a pointer. Each page has a 24 byte header, all little-endian:
-//! the bytes `BCAT›, a `u32› format version, the `u64› number of the next page
-//! in the chain (0 ends the chain, since page 0 is never a later link), a `u32›
+//! the bytes `BCAT`, a `u32` format version, the `u64` number of the next page
+//! in the chain (0 ends the chain, since page 0 is never a later link), a `u32`
 //! payload length and a CRC-32 of the header up to the checksum plus the
 //! payload. The payloads of all pages joined together are the catalog bytes
-//! written by [`Catalog::to_bytes›]. When the catalog grows it takes more
+//! written by [`Catalog::to_bytes`]. When the catalog grows it takes more
 //! pages from the end of the file. When it shrinks the extra pages stay in the
 //! chain with empty payloads, so no page is lost.
 //!
@@ -35,7 +35,7 @@ pub enum CatalogError {
     Corrupt(String),
     /// A name or list is too long to store.
     TooLarge(&'static str),
-    /// The statement is not a `CREATE› or `DROP› of a table or index.
+    /// The statement is not a `CREATE` or `DROP` of a table or index.
     NotDdl,
     TableExists(String),
     IndexExists(String),
@@ -122,12 +122,12 @@ pub struct ColumnSchema {
     pub primary_key: bool,
     pub not_null: bool,
     pub unique: bool,
-    /// The `DEFAULT› value, which must be a literal.
+    /// The `DEFAULT` value, which must be a literal.
     pub default: Option<Value>,
 }
 
 impl ColumnSchema {
-    /// Whether `NULL› may be stored. Primary key columns never allow it.
+    /// Whether `NULL` may be stored. Primary key columns never allow it.
     pub fn accepts_null(&self) -> bool {
         !self.not_null && !self.primary_key
     }
@@ -140,7 +140,7 @@ pub struct TableSchema {
     pub columns: Vec<ColumnSchema>,
     /// The primary key columns in key order. Empty when there is none.
     pub primary_key: Vec<String>,
-    /// Table-level `UNIQUE› constraints, each a list of column names.
+    /// Table-level `UNIQUE` constraints, each a list of column names.
     pub unique_keys: Vec<Vec<String>>,
     /// The first page of the table's B-tree, once one exists.
     pub root_page: Option<u64>,
@@ -201,7 +201,7 @@ fn resolve_columns(
     Ok(resolved)
 }
 
-/// The value of a `DEFAULT› expression: a literal, optionally signed.
+/// The value of a `DEFAULT` expression: a literal, optionally signed.
 fn default_value(expr: &Expr) -> Result<Value, String> {
     match expr {
         Expr::Literal(literal) => Ok(Value::from_literal(literal)),
@@ -334,8 +334,8 @@ impl Catalog {
 
     /// Add a table in memory. Nothing is written until the catalog is saved.
     ///
-    /// Returns `false› without changing anything when the table exists and
-    /// the statement says `IF NOT EXISTS›.
+    /// Returns `false` without changing anything when the table exists and
+    /// the statement says `IF NOT EXISTS`.
     pub fn add_table(&mut self, stmt: &CreateTable) -> Result<bool, CatalogError> {
         if self.table(&stmt.name).is_some() {
             return if stmt.if_not_exists {
@@ -367,8 +367,8 @@ impl Catalog {
 
     /// Add an index in memory. The table and every column must exist.
     ///
-    /// Returns `false› without changing anything when the index exists and
-    /// the statement says `IF NOT EXISTS›.
+    /// Returns `false` without changing anything when the index exists and
+    /// the statement says `IF NOT EXISTS`.
     pub fn add_index(&mut self, stmt: &CreateIndex) -> Result<bool, CatalogError> {
         if self.index(&stmt.name).is_some() {
             return if stmt.if_not_exists {
@@ -397,8 +397,8 @@ impl Catalog {
 
     /// Remove a table and its indexes in memory.
     ///
-    /// A missing table is an error unless `if_exists› is set, in which case
-    /// the result is `false›.
+    /// A missing table is an error unless `if_exists` is set, in which case
+    /// the result is `false`.
     pub fn remove_table(&mut self, name: &str, if_exists: bool) -> Result<bool, CatalogError> {
         let Some(position) = self.tables.iter().position(|table| same(&table.name, name)) else {
             return if if_exists {
@@ -415,8 +415,8 @@ impl Catalog {
 
     /// Remove an index in memory.
     ///
-    /// A missing index is an error unless `if_exists› is set, in which case
-    /// the result is `false›.
+    /// A missing index is an error unless `if_exists` is set, in which case
+    /// the result is `false`.
     pub fn remove_index(&mut self, name: &str, if_exists: bool) -> Result<bool, CatalogError> {
         let Some(position) = self
             .indexes
@@ -651,8 +651,8 @@ impl<'a> Reader<'a> {
 }
 
 impl Catalog {
-    /// The catalog as bytes: a `u32› table count and the tables, then a `u32›
-    /// index count and the indexes. Text is a `u32› length and UTF-8 bytes.
+    /// The catalog as bytes: a `u32` table count and the tables, then a `u32`
+    /// index count and the indexes. Text is a `u32` length and UTF-8 bytes.
     pub fn to_bytes(&self) -> Result<Vec<u8>, CatalogError> {
         let mut out = Vec::new();
         put_count(&mut out, self.tables.len())?;
@@ -666,8 +666,8 @@ impl Catalog {
         Ok(out)
     }
 
-    /// Read a catalog written by [`Catalog::to_bytes›]. Damaged or inconsistent
-    /// bytes give `CatalogError::Corrupt›.
+    /// Read a catalog written by [`Catalog::to_bytes`]. Damaged or inconsistent
+    /// bytes give `CatalogError::Corrupt`.
     pub fn from_bytes(bytes: &[u8]) -> Result<Catalog, CatalogError> {
         let mut reader = Reader { buf: bytes, pos: 0 };
         let mut catalog = Catalog::new();
@@ -860,8 +860,8 @@ impl Catalog {
         result
     }
 
-    /// Create a table and save the catalog. Returns `false› when the table
-    /// exists and the statement says `IF NOT EXISTS›.
+    /// Create a table and save the catalog. Returns `false` when the table
+    /// exists and the statement says `IF NOT EXISTS`.
     pub fn create_table(
         &mut self,
         pager: &mut Pager,
@@ -875,7 +875,7 @@ impl Catalog {
         Ok(created)
     }
 
-    /// Parse one `CREATE TABLE› statement and create the table.
+    /// Parse one `CREATE TABLE` statement and create the table.
     pub fn create_table_from_sql(
         &mut self,
         pager: &mut Pager,
@@ -887,8 +887,8 @@ impl Catalog {
         }
     }
 
-    /// Create an index and save the catalog. Returns `false› when the index
-    /// exists and the statement says `IF NOT EXISTS›.
+    /// Create an index and save the catalog. Returns `false` when the index
+    /// exists and the statement says `IF NOT EXISTS`.
     pub fn create_index(
         &mut self,
         pager: &mut Pager,
@@ -932,9 +932,9 @@ impl Catalog {
         Ok(dropped)
     }
 
-    /// Run a `CREATE TABLE›, `CREATE INDEX›, `DROP TABLE› or `DROP INDEX›
+    /// Run a `CREATE TABLE`, `CREATE INDEX`, `DROP TABLE` or `DROP INDEX`
     /// statement. Returns whether the catalog changed. Other statements are
-    /// `CatalogError::NotDdl›.
+    /// `CatalogError::NotDdl`.
     pub fn execute(&mut self, pager: &mut Pager, stmt: &Statement) -> Result<bool, CatalogError> {
         match stmt {
             Statement::CreateTable(stmt) => self.create_table(pager, stmt),
