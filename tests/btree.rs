@@ -37,6 +37,13 @@ impl TempDir {
         pager.append_page(&[0; PAGE_SIZE]).unwrap();
         BufferPool::new(pager, NonZeroUsize::new(capacity).unwrap())
     }
+
+    fn reopen(&self, capacity: usize) -> BufferPool {
+        BufferPool::new(
+            Pager::open(self.db()).unwrap(),
+            NonZeroUsize::new(capacity).unwrap(),
+        )
+    }
 }
 
 impl Drop for TempDir {
@@ -144,4 +151,71 @@ fn long_keys_grow_the_tree_several_levels() {
     let shape = tree.check(&mut pool).unwrap();
     assert!(shape.height >= 4, "{shape:?}");
     assert!(shape.internal_pages > 1, "{shape:?}");
+}
+
+#[test]
+fn a_flushed_tree_survives_reopen_through_a_small_cache() {
+    let temp = TempDir::new();
+    let mut rng = Rng(0x0dd_ba11);
+    let keys: Vec<Vec<u8>> = (0..3000)
+        .map(|_| {
+            let mut key = rng.next().to_be_bytes().to_vec();
+            key.resize(120, 1);
+            key
+        })
+        .collect();
+    let (root, oracle, shape) = {
+        // Four frames force evictions of dirty pages during the inserts.
+        let mut pool = temp.create(4);
+        let (tree, oracle) = insert_and_verify(&mut pool, &keys);
+        pool.flush().unwrap();
+        (tree.root(), oracle, tree.check(&mut pool).unwrap())
+    };
+    assert!(shape.height >= 3, "{shape:?}");
+    let mut pool = temp.reopen(4);
+    let tree = BTree::open(&mut pool, root).unwrap();
+    assert_eq!(tree.check(&mut pool).unwrap(), shape);
+    verify(&mut pool, tree, &oracle);
+    assert_eq!(pool.read_page(0).unwrap(), &[0; PAGE_SIZE]);
+
+    // Writes after the reopen land in the same tree.
+    let mut oracle = oracle;
+    for n in 0..500u64 {
+        let key = n.to_be_bytes();
+        tree.insert(&mut pool, &key, b"late").unwrap();
+        oracle.insert(key.to_vec(), b"late".to_vec());
+    }
+    pool.flush().unwrap();
+    drop(pool);
+    let mut pool = temp.reopen(8);
+    let tree = BTree::open(&mut pool, root).unwrap();
+    verify(&mut pool, tree, &oracle);
+}
+
+#[test]
+fn two_trees_share_one_file_without_touching_each_other() {
+    let temp = TempDir::new();
+    let mut pool = temp.create(8);
+    let (evens, odds) = (
+        BTree::create(&mut pool).unwrap(),
+        BTree::create(&mut pool).unwrap(),
+    );
+    let mut even_oracle = Oracle::new();
+    let mut odd_oracle = Oracle::new();
+    for n in 0..4000u64 {
+        let (tree, oracle) = if n % 2 == 0 {
+            (evens, &mut even_oracle)
+        } else {
+            (odds, &mut odd_oracle)
+        };
+        let key = n.to_be_bytes().to_vec();
+        tree.insert(&mut pool, &key, &value_for(&key)).unwrap();
+        oracle.insert(key.clone(), value_for(&key));
+    }
+    pool.flush().unwrap();
+    drop(pool);
+    let mut pool = temp.reopen(8);
+    verify(&mut pool, evens, &even_oracle);
+    verify(&mut pool, odds, &odd_oracle);
+    assert_eq!(evens.get(&mut pool, &1u64.to_be_bytes()).unwrap(), None);
 }
