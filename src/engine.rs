@@ -8,7 +8,7 @@
 use std::{collections::HashSet, fmt, io, path::Path};
 
 use crate::{
-    ast::{Insert, Select, Statement, Update},
+    ast::{Delete, Insert, Select, Statement, Update},
     catalog::{Catalog, CatalogError, TableSchema},
     eval::{EvalError, Scope, eval},
     pager::Pager,
@@ -206,7 +206,7 @@ impl Database {
             Statement::Insert(insert) => self.insert(insert),
             Statement::Select(select) => Ok(ExecResult::Rows(self.select(select)?)),
             Statement::Update(update) => self.update(update),
-            Statement::Delete(_) => Err(EngineError::Unsupported("DELETE".into())),
+            Statement::Delete(delete) => self.delete(delete),
             Statement::CreateIndex(_) => Err(EngineError::Unsupported("CREATE INDEX".into())),
             Statement::DropIndex { .. } => Err(EngineError::Unsupported("DROP INDEX".into())),
         }
@@ -454,6 +454,30 @@ impl Database {
             table::rewrite(&mut self.pager, root, &rows)?;
         }
         Ok(ExecResult::Updated(count))
+    }
+}
+
+impl Database {
+    fn delete(&mut self, stmt: &Delete) -> Result<ExecResult, EngineError> {
+        let schema = self.schema(&stmt.table)?;
+        let scope = scope_for(&schema, &schema.name);
+        if let Some(condition) = &stmt.where_clause {
+            query::check(condition, &scope)?;
+        }
+        let rows = self.rows(&schema)?;
+        let total = rows.len();
+        let mut kept = Vec::with_capacity(total);
+        for row in rows {
+            if !query::matches(stmt.where_clause.as_ref(), &scope, &row)? {
+                kept.push(row);
+            }
+        }
+        let count = total - kept.len();
+        if count > 0 {
+            let root = self.root(&schema)?;
+            table::rewrite(&mut self.pager, root, &kept)?;
+        }
+        Ok(ExecResult::Deleted(count))
     }
 }
 
@@ -757,5 +781,32 @@ mod tests {
                 vec![Value::Null, Value::Integer(300)],
             ]
         );
+    }
+
+    #[test]
+    fn delete_removes_matching_rows() {
+        let temp = TempDir::new();
+        let mut db = Database::create(temp.db()).unwrap();
+        run(&mut db, "CREATE TABLE t (id INTEGER, flag INTEGER)");
+        assert_eq!(run(&mut db, "DELETE FROM t"), ExecResult::Deleted(0));
+        run(
+            &mut db,
+            "INSERT INTO t VALUES (1, 1), (2, NULL), (3, 0), (4, 1)",
+        );
+        assert_eq!(
+            run(&mut db, "DELETE FROM t WHERE flag = 1"),
+            ExecResult::Deleted(2)
+        );
+        assert_eq!(
+            run(&mut db, "DELETE FROM t WHERE NOT flag = 1"),
+            ExecResult::Deleted(1)
+        );
+        assert_eq!(
+            db.query("SELECT id FROM t").unwrap().rows,
+            vec![vec![Value::Integer(2)]]
+        );
+        assert!(db.execute_sql("DELETE FROM t WHERE nope = 1").is_err());
+        assert_eq!(run(&mut db, "DELETE FROM t"), ExecResult::Deleted(1));
+        assert!(db.query("SELECT * FROM t").unwrap().rows.is_empty());
     }
 }
