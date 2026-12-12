@@ -1,0 +1,291 @@
+//! The database engine: runs SQL statements against tables stored in one file.
+//!
+//! A [`Database`] owns the file's pager and catalog. Table rows live in page
+//! chains from [`crate::table`]. Every statement writes straight to the file
+//! and syncs before it returns. The write-ahead log is not wired in yet, so a
+//! crash in the middle of a statement can leave it half applied.
+
+use std::{fmt, io, path::Path};
+
+use crate::{
+    ast::Statement,
+    catalog::{Catalog, CatalogError},
+    eval::EvalError,
+    pager::Pager,
+    parser::{ParseError, parse_sql},
+    table::{Row, TableError},
+    types::TypeError,
+};
+
+/// Why a statement failed.
+#[derive(Debug)]
+pub enum EngineError {
+    Io(io::Error),
+    Parse(ParseError),
+    Catalog(CatalogError),
+    Storage(TableError),
+    Eval(EvalError),
+    /// A value does not fit its column.
+    Type {
+        column: String,
+        error: TypeError,
+    },
+    /// A row breaks a `PRIMARY KEY` or `UNIQUE` constraint.
+    Constraint(String),
+    /// The statement does not fit the table, such as the wrong number of values.
+    Invalid(String),
+    /// Valid SQL that the engine does not run yet.
+    Unsupported(String),
+}
+
+impl fmt::Display for EngineError {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match self {
+            EngineError::Io(error) => write!(f, "I/O error: {error}"),
+            EngineError::Parse(error) => write!(f, "{error}"),
+            EngineError::Catalog(error) => write!(f, "{error}"),
+            EngineError::Storage(error) => write!(f, "{error}"),
+            EngineError::Eval(error) => write!(f, "{error}"),
+            EngineError::Type { column, error } => write!(f, "column {column}: {error}"),
+            EngineError::Constraint(reason) => write!(f, "constraint failed: {reason}"),
+            EngineError::Invalid(reason) => f.write_str(reason),
+            EngineError::Unsupported(what) => write!(f, "{what} is not supported yet"),
+        }
+    }
+}
+
+impl std::error::Error for EngineError {
+    fn source(&self) -> Option<&(dyn std::error::Error + 'static)> {
+        match self {
+            EngineError::Io(error) => Some(error),
+            EngineError::Parse(error) => Some(error),
+            EngineError::Catalog(error) => Some(error),
+            EngineError::Storage(error) => Some(error),
+            EngineError::Eval(error) => Some(error),
+            EngineError::Type { error, .. } => Some(error),
+            _ => None,
+        }
+    }
+}
+
+impl From<io::Error> for EngineError {
+    fn from(error: io::Error) -> EngineError {
+        EngineError::Io(error)
+    }
+}
+
+impl From<ParseError> for EngineError {
+    fn from(error: ParseError) -> EngineError {
+        EngineError::Parse(error)
+    }
+}
+
+impl From<CatalogError> for EngineError {
+    fn from(error: CatalogError) -> EngineError {
+        EngineError::Catalog(error)
+    }
+}
+
+impl From<TableError> for EngineError {
+    fn from(error: TableError) -> EngineError {
+        EngineError::Storage(error)
+    }
+}
+
+impl From<EvalError> for EngineError {
+    fn from(error: EvalError) -> EngineError {
+        EngineError::Eval(error)
+    }
+}
+
+/// The rows a query returned, with a name for each column.
+#[derive(Debug, Clone, PartialEq)]
+pub struct QueryResult {
+    pub columns: Vec<String>,
+    pub rows: Vec<Row>,
+}
+
+/// What one statement did.
+#[derive(Debug, Clone, PartialEq)]
+pub enum ExecResult {
+    /// `created` is false when `IF NOT EXISTS` found the table already there.
+    CreatedTable {
+        name: String,
+        created: bool,
+    },
+    /// `dropped` is false when `IF EXISTS` found no table.
+    DroppedTable {
+        name: String,
+        dropped: bool,
+    },
+    Inserted(usize),
+    Updated(usize),
+    Deleted(usize),
+    Rows(QueryResult),
+}
+
+/// An open database file.
+pub struct Database {
+    pager: Pager,
+    catalog: Catalog,
+}
+
+impl Database {
+    /// Create a new database file, refusing to overwrite an existing path.
+    pub fn create(path: impl AsRef<Path>) -> Result<Database, EngineError> {
+        let mut pager = Pager::create(path)?;
+        let mut catalog = Catalog::new();
+        catalog.save(&mut pager)?;
+        Ok(Database { pager, catalog })
+    }
+
+    /// Open an existing database file.
+    pub fn open(path: impl AsRef<Path>) -> Result<Database, EngineError> {
+        let mut pager = Pager::open(path)?;
+        let mut catalog = Catalog::open(&mut pager)?;
+        if pager.page_count() == 0 {
+            catalog.save(&mut pager)?;
+        }
+        Ok(Database { pager, catalog })
+    }
+
+    /// Open the file at `path`, creating it first if it does not exist.
+    pub fn open_or_create(path: impl AsRef<Path>) -> Result<Database, EngineError> {
+        if path.as_ref().exists() {
+            Database::open(path)
+        } else {
+            Database::create(path)
+        }
+    }
+
+    /// The table and index definitions.
+    pub fn catalog(&self) -> &Catalog {
+        &self.catalog
+    }
+
+    /// Run SQL text holding one or more statements separated by `;`.
+    ///
+    /// Statements run in order and each one is saved before the next starts.
+    /// The first error stops the rest, and statements before it stay applied.
+    pub fn execute_sql(&mut self, sql: &str) -> Result<Vec<ExecResult>, EngineError> {
+        let mut results = Vec::new();
+        for statement in parse_sql(sql)? {
+            results.push(self.execute(&statement)?);
+        }
+        Ok(results)
+    }
+
+    /// Run one parsed statement.
+    pub fn execute(&mut self, statement: &Statement) -> Result<ExecResult, EngineError> {
+        match statement {
+            Statement::CreateTable(create) => {
+                let created = self.catalog.create_table(&mut self.pager, create)?;
+                Ok(ExecResult::CreatedTable {
+                    name: create.name.clone(),
+                    created,
+                })
+            }
+            Statement::DropTable { name, if_exists } => {
+                let dropped = self.catalog.drop_table(&mut self.pager, name, *if_exists)?;
+                Ok(ExecResult::DroppedTable {
+                    name: name.clone(),
+                    dropped,
+                })
+            }
+            Statement::Insert(_) => Err(EngineError::Unsupported("INSERT".into())),
+            Statement::Select(_) => Err(EngineError::Unsupported("SELECT".into())),
+            Statement::Update(_) => Err(EngineError::Unsupported("UPDATE".into())),
+            Statement::Delete(_) => Err(EngineError::Unsupported("DELETE".into())),
+            Statement::CreateIndex(_) => Err(EngineError::Unsupported("CREATE INDEX".into())),
+            Statement::DropIndex { .. } => Err(EngineError::Unsupported("DROP INDEX".into())),
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::{
+        fs,
+        path::PathBuf,
+        sync::atomic::{AtomicUsize, Ordering},
+    };
+
+    struct TempDir(PathBuf);
+
+    impl TempDir {
+        fn new() -> Self {
+            static NEXT: AtomicUsize = AtomicUsize::new(0);
+            let id = NEXT.fetch_add(1, Ordering::Relaxed);
+            let path =
+                std::env::temp_dir().join(format!("bedrock-engine-{}-{id}", std::process::id()));
+            let _ = fs::remove_dir_all(&path);
+            fs::create_dir(&path).unwrap();
+            Self(path)
+        }
+
+        fn db(&self) -> PathBuf {
+            self.0.join("test.db")
+        }
+    }
+
+    impl Drop for TempDir {
+        fn drop(&mut self) {
+            let _ = fs::remove_dir_all(&self.0);
+        }
+    }
+
+    fn run(db: &mut Database, sql: &str) -> ExecResult {
+        db.execute_sql(sql).unwrap().pop().unwrap()
+    }
+
+    #[test]
+    fn tables_are_created_and_dropped() {
+        let temp = TempDir::new();
+        let mut db = Database::create(temp.db()).unwrap();
+        assert_eq!(
+            run(&mut db, "CREATE TABLE t (id INTEGER)"),
+            ExecResult::CreatedTable {
+                name: "t".into(),
+                created: true
+            }
+        );
+        assert_eq!(
+            run(&mut db, "CREATE TABLE IF NOT EXISTS t (id INTEGER)"),
+            ExecResult::CreatedTable {
+                name: "t".into(),
+                created: false
+            }
+        );
+        drop(db);
+        let mut db = Database::open(temp.db()).unwrap();
+        assert!(db.catalog().table("t").is_some());
+        assert_eq!(
+            run(&mut db, "DROP TABLE t"),
+            ExecResult::DroppedTable {
+                name: "t".into(),
+                dropped: true
+            }
+        );
+        assert!(matches!(
+            db.execute_sql("DROP TABLE t"),
+            Err(EngineError::Catalog(CatalogError::NoSuchTable(_)))
+        ));
+        assert!(matches!(
+            db.execute_sql("CREATE INDEX i ON t (id)"),
+            Err(EngineError::Unsupported(_))
+        ));
+    }
+
+    #[test]
+    fn open_or_create_makes_the_file_once() {
+        let temp = TempDir::new();
+        Database::open_or_create(temp.db())
+            .unwrap()
+            .execute_sql("CREATE TABLE t (id INTEGER)")
+            .unwrap();
+        let db = Database::open_or_create(temp.db()).unwrap();
+        assert_eq!(db.catalog().tables().len(), 1);
+        assert!(Database::create(temp.db()).is_err());
+    }
+}
