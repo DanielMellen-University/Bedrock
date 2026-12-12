@@ -5,10 +5,12 @@
 
 pub mod ast;
 pub mod buffer_pool;
+pub mod catalog;
 pub mod lexer;
 pub mod pager;
 pub mod parser;
 pub mod recovery;
+pub mod types;
 pub mod wal;
 
 pub use ast::Statement;
