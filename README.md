@@ -143,8 +143,9 @@ write-ahead log yet.
 
 `bedrock::engine::Database` opens a database file and runs SQL against it.
 `CREATE TABLE`, `DROP TABLE`, `INSERT`, `SELECT ... WHERE`, `UPDATE` and
-`DELETE` work today, and `SELECT` can sort and cut its rows with `ORDER BY`,
-`LIMIT` and `OFFSET`.
+`DELETE` work today. `SELECT` can sort and cut its rows with `ORDER BY`,
+`LIMIT` and `OFFSET`, and fold them with `COUNT`, `SUM`, `AVG`, `MIN`, `MAX`
+and `GROUP BY`.
 
 ```rust
 let mut db = Database::open_or_create("shop.db")?;
@@ -152,6 +153,7 @@ db.execute_sql("CREATE TABLE items (id INTEGER PRIMARY KEY, name TEXT, price REA
 db.execute_sql("INSERT INTO items VALUES (1, 'lamp', 24.5), (2, 'desk', 180)")?;
 let cheap = db.query("SELECT name FROM items WHERE price < 100")?;
 let top = db.query("SELECT name FROM items ORDER BY price DESC LIMIT 1")?;
+let stats = db.query("SELECT COUNT(*), AVG(price) FROM items")?;
 ```
 
 Each table keeps its rows in a chain of pages that starts at the root page
@@ -166,8 +168,8 @@ Expressions support `=`, `!=`, `<`, `<=`, `>`, `>=`, `AND`, `OR`,
 `NOT`, `IS [NOT] NULL`, `IN`, `BETWEEN`, `LIKE`, `||`, unary minus and
 `+ - * / %`. Comparisons with `NULL` are unknown, and `WHERE` keeps only rows
 whose condition is true. Integer math fails on overflow, and division by zero
-gives `NULL`. Joins, indexes, `DISTINCT` and aggregates parse but return a
-"not supported yet" error for now.
+gives `NULL`. Joins, indexes and `SELECT DISTINCT` parse but return a "not supported yet"
+error for now.
 
 `ORDER BY` sorts by one or more terms, each `ASC` (the default) or `DESC`. A
 term can be a column, an expression, a select-list alias or the 1-based
@@ -176,8 +178,44 @@ first when ascending and last when descending, and rows that tie keep their
 table order. `LIMIT` keeps at most that many rows and `OFFSET` skips rows
 first; both run after `WHERE` and `ORDER BY` and must be non-negative
 integers. `LIMIT 0` returns no rows. Both also work in the `SELECT` of an
-`INSERT ... SELECT`. Statements do not go through the
-write-ahead log yet, and a dropped table's pages are not reused.
+`INSERT ... SELECT`.
+
+Aggregates fold the rows a query reads into one value per group:
+
+| Call | Result |
+| --- | --- |
+| `COUNT(*)` | every row, including rows of `NULL`s |
+| `COUNT(x)` | the rows where `x` is not `NULL` |
+| `SUM(x)` | the total, an `INTEGER` unless a `REAL` is added; fails on integer overflow |
+| `AVG(x)` | the mean, always a `REAL` |
+| `MIN(x)`, `MAX(x)` | the smallest or largest by `Value::compare`, so any type works |
+
+All but `COUNT(*)` skip `NULL` values, and `SUM`, `AVG`, `MIN` and `MAX` give
+`NULL` when there is nothing to fold. `SUM` and `AVG` accept only numbers.
+`DISTINCT` inside a call, as in `COUNT(DISTINCT x)`, folds each distinct value
+once. Without `GROUP BY` the whole table is one group, so an empty table still
+returns one row: `COUNT` is 0 and the rest are `NULL`.
+
+`GROUP BY` takes columns or expressions, a select-list alias, or the 1-based
+position of an output column. `NULL` keys fall into one group, groups come out
+in key order, and an empty input gives no groups. `HAVING` filters groups
+after they are folded. The select list, `HAVING` and `ORDER BY` can mix
+aggregates and grouping expressions, as in `SUM(qty) / COUNT(qty)`. An
+aggregate in `WHERE`, an aggregate inside another, and a plain column that is
+neither grouped nor inside an aggregate are errors.
+
+```sql
+SELECT region, COUNT(*) AS orders, SUM(qty) AS units
+FROM sales
+WHERE price IS NOT NULL
+GROUP BY region
+HAVING SUM(qty) >= 10
+ORDER BY units DESC
+LIMIT 3;
+```
+
+Statements do not go through the write-ahead log yet, and a dropped table's
+pages are not reused.
 
 The `bedrock` binary is an interactive shell on one file, which it creates if
 needed:
