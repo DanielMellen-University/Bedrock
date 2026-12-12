@@ -90,6 +90,16 @@ pub struct Projection {
 
 impl Projection {
     pub fn new(items: &[SelectItem], scope: &Scope) -> Result<Projection, EngineError> {
+        let projection = Projection::expand(items, scope)?;
+        for (_, expr) in &projection.columns {
+            check(expr, scope)?;
+        }
+        Ok(projection)
+    }
+
+    /// Expand the stars in a select list and name each output column,
+    /// without checking the expressions.
+    pub fn expand(items: &[SelectItem], scope: &Scope) -> Result<Projection, EngineError> {
         let mut columns = Vec::new();
         for item in items {
             match item {
@@ -113,13 +123,17 @@ impl Projection {
                     }
                 }
                 SelectItem::Expr { expr, alias } => {
-                    check(expr, scope)?;
                     let name = alias.clone().unwrap_or_else(|| to_sql(expr));
                     columns.push((name, expr.clone()));
                 }
             }
         }
         Ok(Projection { columns })
+    }
+
+    /// The output columns, in order: each name and its expression.
+    pub fn columns(&self) -> &[(String, Expr)] {
+        &self.columns
     }
 
     /// The output column names, in order.
@@ -167,8 +181,7 @@ impl Projection {
                 .collect::<Result<Vec<_>, EngineError>>()?;
             keyed.push((values, output));
         }
-        keyed.sort_by(|a, b| compare_keys(keys, &a.0, &b.0));
-        Ok(keyed.into_iter().map(|(_, output)| output).collect())
+        Ok(sort_keyed(keys, keyed))
     }
 
     /// Turn the `ORDER BY` terms of a query into sort keys.
@@ -181,6 +194,19 @@ impl Projection {
         &self,
         order_by: &[OrderBy],
         scope: &Scope,
+    ) -> Result<Vec<SortKey>, EngineError> {
+        self.sort_keys_with(order_by, |expr| {
+            check(expr, scope)?;
+            Ok(KeySource::Expr(expr.clone()))
+        })
+    }
+
+    /// Like `sort_keys`, but `source_key` decides how a term that is not an
+    /// output column is evaluated.
+    pub fn sort_keys_with(
+        &self,
+        order_by: &[OrderBy],
+        mut source_key: impl FnMut(&Expr) -> Result<KeySource, EngineError>,
     ) -> Result<Vec<SortKey>, EngineError> {
         order_by
             .iter()
@@ -204,10 +230,10 @@ impl Projection {
                             .position(|(output, _)| output.eq_ignore_ascii_case(name))
                         {
                             Some(index) => KeySource::Output(index),
-                            None => self.source_key(&term.expr, scope)?,
+                            None => source_key(&term.expr)?,
                         }
                     }
-                    expr => self.source_key(expr, scope)?,
+                    expr => source_key(expr)?,
                 };
                 Ok(SortKey {
                     source,
@@ -215,11 +241,6 @@ impl Projection {
                 })
             })
             .collect()
-    }
-
-    fn source_key(&self, expr: &Expr, scope: &Scope) -> Result<KeySource, EngineError> {
-        check(expr, scope)?;
-        Ok(KeySource::Expr(expr.clone()))
     }
 }
 
@@ -278,6 +299,13 @@ pub enum KeySource {
 pub struct SortKey {
     pub source: KeySource,
     pub descending: bool,
+}
+
+/// Sort output rows by their sort values. Rows that tie on every key keep
+/// their order.
+fn sort_keyed(keys: &[SortKey], mut keyed: Vec<(Vec<Value>, Row)>) -> Vec<Row> {
+    keyed.sort_by(|a, b| compare_keys(keys, &a.0, &b.0));
+    keyed.into_iter().map(|(_, output)| output).collect()
 }
 
 /// Compare two rows of sort values, one value per key. Each key uses the
