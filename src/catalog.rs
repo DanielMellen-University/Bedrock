@@ -3,7 +3,7 @@
 use std::{fmt, io};
 
 use crate::{
-    ast::{CreateTable, Expr, UnaryOp},
+    ast::{CreateIndex, CreateTable, Expr, UnaryOp},
     parser::ParseError,
     types::{ColumnType, Value},
 };
@@ -331,6 +331,90 @@ impl Catalog {
     }
 }
 
+impl Catalog {
+    pub fn index(&self, name: &str) -> Option<&IndexSchema> {
+        self.indexes.iter().find(|index| same(&index.name, name))
+    }
+
+    /// The indexes on one table, in the order they were created.
+    pub fn indexes_for_table<'a>(
+        &'a self,
+        table: &'a str,
+    ) -> impl Iterator<Item = &'a IndexSchema> {
+        self.indexes
+            .iter()
+            .filter(move |index| same(&index.table, table))
+    }
+
+    /// Add an index in memory. The table and every column must exist.
+    ///
+    /// Returns `false› without changing anything when the index exists and
+    /// the statement says `IF NOT EXISTS›.
+    pub fn add_index(&mut self, stmt: &CreateIndex) -> Result<bool, CatalogError> {
+        if self.index(&stmt.name).is_some() {
+            return if stmt.if_not_exists {
+                Ok(false)
+            } else {
+                Err(CatalogError::IndexExists(stmt.name.clone()))
+            };
+        }
+        let table = self
+            .table(&stmt.table)
+            .ok_or_else(|| CatalogError::NoSuchTable(stmt.table.clone()))?;
+        if stmt.columns.is_empty() {
+            return Err(CatalogError::NoColumns(stmt.name.clone()));
+        }
+        let columns = resolve_columns(&table.name, &table.columns, &stmt.columns)?;
+        let table = table.name.clone();
+        self.indexes.push(IndexSchema {
+            name: stmt.name.clone(),
+            table,
+            columns,
+            unique: stmt.unique,
+            root_page: None,
+        });
+        Ok(true)
+    }
+
+    /// Remove a table and its indexes in memory.
+    ///
+    /// A missing table is an error unless `if_exists› is set, in which case
+    /// the result is `false›.
+    pub fn remove_table(&mut self, name: &str, if_exists: bool) -> Result<bool, CatalogError> {
+        let Some(position) = self.tables.iter().position(|table| same(&table.name, name)) else {
+            return if if_exists {
+                Ok(false)
+            } else {
+                Err(CatalogError::NoSuchTable(name.to_string()))
+            };
+        };
+        let removed = self.tables.remove(position);
+        self.indexes
+            .retain(|index| !same(&index.table, &removed.name));
+        Ok(true)
+    }
+
+    /// Remove an index in memory.
+    ///
+    /// A missing index is an error unless `if_exists› is set, in which case
+    /// the result is `false›.
+    pub fn remove_index(&mut self, name: &str, if_exists: bool) -> Result<bool, CatalogError> {
+        let Some(position) = self
+            .indexes
+            .iter()
+            .position(|index| same(&index.name, name))
+        else {
+            return if if_exists {
+                Ok(false)
+            } else {
+                Err(CatalogError::NoSuchIndex(name.to_string()))
+            };
+        };
+        self.indexes.remove(position);
+        Ok(true)
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -340,6 +424,13 @@ mod tests {
         match parse_statement(sql).unwrap() {
             Statement::CreateTable(stmt) => stmt,
             other => panic!("not a CREATE TABLE: {other:?}"),
+        }
+    }
+
+    fn create_index(sql: &str) -> CreateIndex {
+        match parse_statement(sql).unwrap() {
+            Statement::CreateIndex(stmt) => stmt,
+            other => panic!("not a CREATE INDEX: {other:?}"),
         }
     }
 
@@ -513,5 +604,103 @@ mod tests {
                 "{sql}"
             );
         }
+    }
+
+    fn catalog_with_users() -> Catalog {
+        let mut catalog = Catalog::new();
+        catalog
+            .add_table(&create_table(
+                "CREATE TABLE users (id INTEGER PRIMARY KEY, name TEXT, age INTEGER)",
+            ))
+            .unwrap();
+        catalog
+    }
+
+    #[test]
+    fn indexes_are_stored_with_the_table_spelling() {
+        let mut catalog = catalog_with_users();
+        let stmt = create_index("CREATE UNIQUE INDEX by_name ON USERS (NAME, age)");
+        assert!(catalog.add_index(&stmt).unwrap());
+        let index = catalog.index("BY_NAME").unwrap();
+        assert_eq!(index.table, "users");
+        assert_eq!(index.columns, vec!["name", "age"]);
+        assert!(index.unique);
+        assert_eq!(index.root_page, None);
+        assert_eq!(catalog.indexes_for_table("users").count(), 1);
+        assert_eq!(catalog.indexes_for_table("other").count(), 0);
+    }
+
+    #[test]
+    fn bad_indexes_are_rejected() {
+        let mut catalog = catalog_with_users();
+        catalog
+            .add_index(&create_index("CREATE INDEX i ON users (name)"))
+            .unwrap();
+        assert!(matches!(
+            catalog.add_index(&create_index("CREATE INDEX i ON users (age)")),
+            Err(CatalogError::IndexExists(_))
+        ));
+        assert!(matches!(
+            catalog.add_index(&create_index("CREATE INDEX j ON nowhere (a)")),
+            Err(CatalogError::NoSuchTable(_))
+        ));
+        assert!(matches!(
+            catalog.add_index(&create_index("CREATE INDEX j ON users (nope)")),
+            Err(CatalogError::NoSuchColumn { .. })
+        ));
+        assert!(matches!(
+            catalog.add_index(&create_index("CREATE INDEX j ON users (age, AGE)")),
+            Err(CatalogError::DuplicateColumn { .. })
+        ));
+        assert_eq!(catalog.indexes().len(), 1);
+    }
+
+    #[test]
+    fn if_not_exists_skips_an_existing_index() {
+        let mut catalog = catalog_with_users();
+        catalog
+            .add_index(&create_index("CREATE INDEX i ON users (name)"))
+            .unwrap();
+        let again = create_index("CREATE INDEX IF NOT EXISTS i ON users (age)");
+        assert!(!catalog.add_index(&again).unwrap());
+        assert_eq!(catalog.index("i").unwrap().columns, vec!["name"]);
+    }
+
+    #[test]
+    fn dropping_a_table_drops_its_indexes() {
+        let mut catalog = catalog_with_users();
+        catalog
+            .add_table(&create_table("CREATE TABLE other (x INTEGER)"))
+            .unwrap();
+        catalog
+            .add_index(&create_index("CREATE INDEX a ON users (name)"))
+            .unwrap();
+        catalog
+            .add_index(&create_index("CREATE INDEX b ON other (x)"))
+            .unwrap();
+        assert!(catalog.remove_table("USERS", false).unwrap());
+        assert!(catalog.table("users").is_none());
+        assert!(catalog.index("a").is_none());
+        assert!(catalog.index("b").is_some());
+        assert!(matches!(
+            catalog.remove_table("users", false),
+            Err(CatalogError::NoSuchTable(_))
+        ));
+        assert!(!catalog.remove_table("users", true).unwrap());
+    }
+
+    #[test]
+    fn dropping_an_index_keeps_the_table() {
+        let mut catalog = catalog_with_users();
+        catalog
+            .add_index(&create_index("CREATE INDEX a ON users (name)"))
+            .unwrap();
+        assert!(catalog.remove_index("a", false).unwrap());
+        assert!(catalog.table("users").is_some());
+        assert!(matches!(
+            catalog.remove_index("a", false),
+            Err(CatalogError::NoSuchIndex(_))
+        ));
+        assert!(!catalog.remove_index("a", true).unwrap());
     }
 }
