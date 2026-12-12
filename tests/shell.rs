@@ -194,3 +194,54 @@ fn order_by_and_limit_print_sorted_rows() {
          (0 rows)\n"
     );
 }
+
+#[test]
+fn aggregates_print_one_row_per_group() {
+    let temp = TempDir::new();
+    let output = bedrock(
+        &[&temp.db()],
+        "CREATE TABLE items (id INTEGER PRIMARY KEY, kind TEXT, price REAL, qty INTEGER);\n\
+         INSERT INTO items VALUES (1, 'lamp', 24.5, 2), (2, 'lamp', 30, NULL), (3, 'desk', 180, 1), (4, NULL, NULL, 4), (5, 'desk', 150, 3);\n\
+         SELECT COUNT(*), COUNT(qty), SUM(qty), AVG(price), MIN(kind), MAX(price) FROM items;\n\
+         SELECT kind, COUNT(*) AS n, SUM(qty) AS units FROM items GROUP BY kind HAVING COUNT(*) > 1 ORDER BY n DESC, kind;\n\
+         SELECT COUNT(*) FROM items WHERE id > 9;\n\
+         SELECT kind, COUNT(*) FROM items WHERE id > 9 GROUP BY kind;\n",
+    );
+    assert!(output.status.success(), "stderr: {}", stderr(&output));
+    assert_eq!(stderr(&output), "");
+    assert_eq!(
+        stdout(&output),
+        "Created table items\n\
+         Inserted 5 rows\n\
+         COUNT(*) | COUNT(qty) | SUM(qty) | AVG(price) | MIN(kind) | MAX(price)\n\
+         ---------+------------+----------+------------+-----------+-----------\n\
+         5        | 4          | 10       | 96.125     | desk      | 180.0\n\
+         (1 row)\n\
+         kind | n | units\n\
+         -----+---+------\n\
+         desk | 2 | 4\n\
+         lamp | 2 | 2\n\
+         (2 rows)\n\
+         COUNT(*)\n\
+         --------\n\
+         0\n\
+         (1 row)\n\
+         kind | COUNT(*)\n\
+         -----+---------\n\
+         (0 rows)\n"
+    );
+}
+
+#[test]
+fn an_ungrouped_column_is_reported_and_the_session_goes_on() {
+    let temp = TempDir::new();
+    let output = bedrock(
+        &[&temp.db()],
+        "CREATE TABLE t (id INTEGER, v INTEGER);\n\
+         INSERT INTO t VALUES (1, 5);\n\
+         SELECT id, SUM(v) FROM t;\n\
+         SELECT SUM(v) FROM t;\n",
+    );
+    assert!(stderr(&output).contains("column id must appear in the GROUP BY clause"));
+    assert!(stdout(&output).ends_with("SUM(v)\n------\n5\n(1 row)\n"));
+}
