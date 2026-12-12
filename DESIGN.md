@@ -30,7 +30,7 @@ From the bottom up:
 4. **Write-ahead log (WAL).** Before a changed page is written to the main file, a record describing the change is appended to the log. On startup after a crash, recovery redoes changes from committed transactions and undoes changes from transactions that never committed. Checkpoints copy logged changes into the main file and trim the log.
 5. **SQL front end.** A lexer splits SQL text into tokens, and a parser turns the tokens into a syntax tree. Bad SQL gives an error with a line and column.
 6. **Catalog.** Table and index definitions are stored inside the database itself, so they survive a reopen. Column types are INTEGER, REAL, TEXT and BLOB.
-7. **Executor.** Runs the statements: INSERT, SELECT with WHERE, UPDATE, DELETE, joins and aggregates. A later item adds ORDER BY and LIMIT.
+7. **Executor.** Runs the statements: INSERT, SELECT with WHERE, ORDER BY and LIMIT, UPDATE, DELETE, joins and aggregates.
 8. **Concurrency.** A reader-writer lock lets many readers run together while writers go one at a time.
 9. **CLI shell.** An interactive prompt for typing SQL, with extras like `.tables`, `.schema`, timing and CSV import later.
 

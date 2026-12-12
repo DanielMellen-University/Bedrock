@@ -711,6 +711,121 @@ mod tests {
         );
     }
 
+    fn ids(db: &mut Database, sql: &str) -> Vec<i64> {
+        db.query(sql)
+            .unwrap()
+            .rows
+            .iter()
+            .map(|row| match row[0] {
+                Value::Integer(n) => n,
+                _ => panic!("expected an integer"),
+            })
+            .collect()
+    }
+
+    fn scores_db(temp: &TempDir) -> Database {
+        let mut db = Database::create(temp.db()).unwrap();
+        run(
+            &mut db,
+            "CREATE TABLE t (id INTEGER, name TEXT, score INTEGER)",
+        );
+        run(
+            &mut db,
+            "INSERT INTO t VALUES (1, 'ada', 30), (2, 'bob', NULL), (3, 'cy', 10), (4, 'di', 30)",
+        );
+        db
+    }
+
+    #[test]
+    fn select_orders_rows_and_cuts_them_to_a_count() {
+        let temp = TempDir::new();
+        let mut db = scores_db(&temp);
+        assert_eq!(
+            ids(&mut db, "SELECT id FROM t ORDER BY score"),
+            [2, 3, 1, 4]
+        );
+        assert_eq!(
+            ids(&mut db, "SELECT id FROM t ORDER BY score DESC, id DESC"),
+            [4, 1, 3, 2]
+        );
+        assert_eq!(
+            ids(
+                &mut db,
+                "SELECT id FROM t ORDER BY score DESC, id DESC LIMIT 2"
+            ),
+            [4, 1]
+        );
+        assert_eq!(
+            ids(&mut db, "SELECT id FROM t ORDER BY id LIMIT 2 OFFSET 1"),
+            [2, 3]
+        );
+        assert_eq!(ids(&mut db, "SELECT id FROM t LIMIT 2"), [1, 2]);
+        assert_eq!(ids(&mut db, "SELECT id FROM t LIMIT 0"), Vec::<i64>::new());
+        assert_eq!(ids(&mut db, "SELECT id FROM t LIMIT 99"), [1, 2, 3, 4]);
+    }
+
+    #[test]
+    fn order_by_filters_first_and_accepts_aliases_and_positions() {
+        let temp = TempDir::new();
+        let mut db = scores_db(&temp);
+        assert_eq!(
+            ids(
+                &mut db,
+                "SELECT id FROM t WHERE score IS NOT NULL ORDER BY name DESC LIMIT 2"
+            ),
+            [4, 3]
+        );
+        assert_eq!(
+            ids(
+                &mut db,
+                "SELECT id, score * 2 AS double FROM t ORDER BY double DESC, 1"
+            ),
+            [1, 4, 3, 2]
+        );
+        assert_eq!(
+            ids(&mut db, "SELECT id FROM t ORDER BY 1 DESC LIMIT 1"),
+            [4]
+        );
+    }
+
+    #[test]
+    fn order_by_and_limit_work_inside_insert_select() {
+        let temp = TempDir::new();
+        let mut db = scores_db(&temp);
+        run(&mut db, "CREATE TABLE top (id INTEGER)");
+        assert_eq!(
+            run(
+                &mut db,
+                "INSERT INTO top SELECT id FROM t ORDER BY score DESC, id LIMIT 2"
+            ),
+            ExecResult::Inserted(2)
+        );
+        assert_eq!(ids(&mut db, "SELECT id FROM top"), [1, 4]);
+    }
+
+    #[test]
+    fn bad_order_by_and_limit_are_rejected_before_any_row_is_returned() {
+        let temp = TempDir::new();
+        let mut db = scores_db(&temp);
+        assert!(matches!(
+            db.query("SELECT id FROM t ORDER BY nope"),
+            Err(EngineError::Eval(EvalError::NoSuchColumn(_)))
+        ));
+        for sql in [
+            "SELECT id FROM t ORDER BY 3",
+            "SELECT id FROM t LIMIT -1",
+            "SELECT id FROM t LIMIT 1 OFFSET -1",
+            "SELECT id FROM t LIMIT 'x'",
+        ] {
+            assert!(
+                matches!(db.query(sql), Err(EngineError::Invalid(_))),
+                "{sql}"
+            );
+        }
+        let empty = db.query("SELECT id FROM t WHERE id > 99 ORDER BY nope");
+        assert!(empty.is_err());
+    }
+
     #[test]
     fn select_reports_bad_columns_and_unsupported_clauses() {
         let temp = TempDir::new();
@@ -725,8 +840,7 @@ mod tests {
             Err(EngineError::Eval(EvalError::NoSuchColumn(_)))
         ));
         for sql in [
-            "SELECT id FROM t ORDER BY id",
-            "SELECT id FROM t LIMIT 1",
+            "SELECT DISTINCT id FROM t",
             "SELECT count(*) FROM t",
             "SELECT id FROM t GROUP BY id",
             "SELECT * FROM t JOIN t AS u ON t.id = u.id",

@@ -2,10 +2,13 @@
 //!
 //! A query runs as a short pipeline: the source rows, then the rows the
 //! `WHERE` clause accepts, then the select list computed for each of them.
-//! Sorting and grouping fit between the filter and the projection.
+//! Rows are sorted as they are projected, and `OFFSET` and `LIMIT` then cut
+//! the sorted rows. Grouping will fit between the filter and the projection.
+
+use std::cmp::Ordering;
 
 use crate::{
-    ast::{Expr, Select, SelectItem},
+    ast::{Expr, Literal, OrderBy, Select, SelectItem},
     engine::{EngineError, QueryResult},
     eval::{EvalError, Scope, eval, is_true, to_sql},
     table::Row,
@@ -34,10 +37,6 @@ pub fn check_supported(select: &Select) -> Result<(), EngineError> {
         "JOIN"
     } else if !select.group_by.is_empty() || select.having.is_some() {
         "GROUP BY"
-    } else if !select.order_by.is_empty() {
-        "ORDER BY"
-    } else if select.limit.is_some() || select.offset.is_some() {
-        "LIMIT"
     } else if select.distinct {
         "SELECT DISTINCT"
     } else {
@@ -147,16 +146,439 @@ fn star_column(column: &crate::eval::ScopeColumn) -> (String, Expr) {
     )
 }
 
+impl Projection {
+    /// Compute the output rows for `rows`, ordered by `keys`. Rows that tie
+    /// on every key keep their source order.
+    pub fn apply_sorted(
+        &self,
+        keys: &[SortKey],
+        scope: &Scope,
+        rows: &[Row],
+    ) -> Result<Vec<Row>, EngineError> {
+        let mut keyed = Vec::with_capacity(rows.len());
+        for row in rows {
+            let output = self.apply(scope, row)?;
+            let values = keys
+                .iter()
+                .map(|key| match &key.source {
+                    KeySource::Output(index) => Ok(output[*index].clone()),
+                    KeySource::Expr(expr) => Ok(eval(expr, scope, row)?),
+                })
+                .collect::<Result<Vec<_>, EngineError>>()?;
+            keyed.push((values, output));
+        }
+        keyed.sort_by(|a, b| compare_keys(keys, &a.0, &b.0));
+        Ok(keyed.into_iter().map(|(_, output)| output).collect())
+    }
+
+    /// Turn the `ORDER BY` terms of a query into sort keys.
+    ///
+    /// A bare name that matches an output column name or alias sorts by that
+    /// column, an integer literal sorts by the output column at that
+    /// 1-based position, and anything else is an expression over the source
+    /// row. Unknown columns are reported even when no rows match.
+    pub fn sort_keys(
+        &self,
+        order_by: &[OrderBy],
+        scope: &Scope,
+    ) -> Result<Vec<SortKey>, EngineError> {
+        order_by
+            .iter()
+            .map(|term| {
+                let source = match &term.expr {
+                    Expr::Literal(Literal::Integer(position)) => {
+                        let index = usize::try_from(*position)
+                            .ok()
+                            .and_then(|position| position.checked_sub(1))
+                            .filter(|index| *index < self.columns.len());
+                        KeySource::Output(index.ok_or_else(|| {
+                            EngineError::Invalid(format!(
+                                "ORDER BY position {position} is not in the select list"
+                            ))
+                        })?)
+                    }
+                    Expr::Column { table: None, name } => {
+                        match self
+                            .columns
+                            .iter()
+                            .position(|(output, _)| output.eq_ignore_ascii_case(name))
+                        {
+                            Some(index) => KeySource::Output(index),
+                            None => self.source_key(&term.expr, scope)?,
+                        }
+                    }
+                    expr => self.source_key(expr, scope)?,
+                };
+                Ok(SortKey {
+                    source,
+                    descending: term.descending,
+                })
+            })
+            .collect()
+    }
+
+    fn source_key(&self, expr: &Expr, scope: &Scope) -> Result<KeySource, EngineError> {
+        check(expr, scope)?;
+        Ok(KeySource::Expr(expr.clone()))
+    }
+}
+
+/// The `OFFSET` and `LIMIT` of a query: how many rows to skip, then the
+/// most to keep.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct Window {
+    pub offset: usize,
+    pub limit: Option<usize>,
+}
+
+impl Window {
+    /// Evaluate the `LIMIT` and `OFFSET` expressions of a query. Both must be
+    /// non-negative integers that do not read any column.
+    pub fn new(select: &Select) -> Result<Window, EngineError> {
+        Ok(Window {
+            offset: count(select.offset.as_ref(), "OFFSET")?.unwrap_or(0),
+            limit: count(select.limit.as_ref(), "LIMIT")?,
+        })
+    }
+
+    /// Skip the offset rows, then keep at most `limit` of the rest.
+    pub fn apply(&self, rows: Vec<Row>) -> Vec<Row> {
+        let rows = rows.into_iter().skip(self.offset);
+        match self.limit {
+            Some(limit) => rows.take(limit).collect(),
+            None => rows.collect(),
+        }
+    }
+}
+
+fn count(expr: Option<&Expr>, clause: &str) -> Result<Option<usize>, EngineError> {
+    let Some(expr) = expr else {
+        return Ok(None);
+    };
+    match eval(expr, &Scope::empty(), &[])? {
+        Value::Integer(n) if n < 0 => Err(EngineError::Invalid(format!(
+            "{clause} must not be negative"
+        ))),
+        Value::Integer(n) => Ok(Some(usize::try_from(n).unwrap_or(usize::MAX))),
+        _ => Err(EngineError::Invalid(format!("{clause} must be an integer"))),
+    }
+}
+
+/// Where the value of one `ORDER BY` term comes from.
+#[derive(Debug, Clone, PartialEq)]
+pub enum KeySource {
+    /// The output column at this position.
+    Output(usize),
+    /// An expression over the source row.
+    Expr(Expr),
+}
+
+/// One resolved `ORDER BY` term.
+#[derive(Debug, Clone, PartialEq)]
+pub struct SortKey {
+    pub source: KeySource,
+    pub descending: bool,
+}
+
+/// Compare two rows of sort values, one value per key. Each key uses the
+/// total order of `Value::compare`, so `NULL` comes first when ascending and
+/// last when descending. Rows that tie on every key compare equal.
+pub fn compare_keys(keys: &[SortKey], a: &[Value], b: &[Value]) -> Ordering {
+    for (key, (left, right)) in keys.iter().zip(a.iter().zip(b)) {
+        let order = left.compare(right);
+        let order = if key.descending {
+            order.reverse()
+        } else {
+            order
+        };
+        if order != Ordering::Equal {
+            return order;
+        }
+    }
+    Ordering::Equal
+}
+
 /// Run a supported `SELECT` over its source rows.
 pub fn run(select: &Select, source: Source) -> Result<QueryResult, EngineError> {
     let projection = Projection::new(&select.items, &source.scope)?;
+    let keys = projection.sort_keys(&select.order_by, &source.scope)?;
+    let window = Window::new(select)?;
     let rows = filter(select.where_clause.as_ref(), &source.scope, source.rows)?;
-    let rows = rows
-        .iter()
-        .map(|row| projection.apply(&source.scope, row))
-        .collect::<Result<_, _>>()?;
+    let rows = projection.apply_sorted(&keys, &source.scope, &rows)?;
     Ok(QueryResult {
         columns: projection.names(),
-        rows,
+        rows: window.apply(rows),
     })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::{ast::Statement, parser::parse_statement};
+
+    fn select(sql: &str) -> Select {
+        match parse_statement(sql).unwrap() {
+            Statement::Select(select) => *select,
+            other => panic!("expected a SELECT, got {other:?}"),
+        }
+    }
+
+    fn int(n: i64) -> Value {
+        Value::Integer(n)
+    }
+
+    fn numbered(count: i64) -> Vec<Row> {
+        (0..count).map(|n| vec![int(n)]).collect()
+    }
+
+    fn firsts(rows: &[Row]) -> Vec<i64> {
+        rows.iter()
+            .map(|row| match row[0] {
+                Value::Integer(n) => n,
+                _ => panic!("not an integer"),
+            })
+            .collect()
+    }
+
+    #[test]
+    fn window_defaults_to_every_row() {
+        let window = Window::new(&select("SELECT 1")).unwrap();
+        assert_eq!(
+            window,
+            Window {
+                offset: 0,
+                limit: None
+            }
+        );
+        assert_eq!(firsts(&window.apply(numbered(4))), [0, 1, 2, 3]);
+    }
+
+    #[test]
+    fn window_limits_and_skips() {
+        let limited = Window::new(&select("SELECT 1 LIMIT 2")).unwrap();
+        assert_eq!(firsts(&limited.apply(numbered(5))), [0, 1]);
+        let skipped = Window::new(&select("SELECT 1 LIMIT 2 OFFSET 3")).unwrap();
+        assert_eq!(firsts(&skipped.apply(numbered(5))), [3, 4]);
+        let only_offset = Window::new(&select("SELECT 1 OFFSET 4")).unwrap();
+        assert_eq!(firsts(&only_offset.apply(numbered(5))), [4]);
+    }
+
+    #[test]
+    fn window_edges_are_empty_or_whole() {
+        let zero = Window::new(&select("SELECT 1 LIMIT 0")).unwrap();
+        assert!(zero.apply(numbered(3)).is_empty());
+        let large = Window::new(&select("SELECT 1 LIMIT 100")).unwrap();
+        assert_eq!(large.apply(numbered(3)).len(), 3);
+        let past = Window::new(&select("SELECT 1 LIMIT 5 OFFSET 9")).unwrap();
+        assert!(past.apply(numbered(3)).is_empty());
+        assert!(large.apply(Vec::new()).is_empty());
+    }
+
+    #[test]
+    fn window_accepts_constant_expressions() {
+        let window = Window::new(&select("SELECT 1 LIMIT 1 + 2 OFFSET 2 * 2")).unwrap();
+        assert_eq!(
+            window,
+            Window {
+                offset: 4,
+                limit: Some(3)
+            }
+        );
+    }
+
+    #[test]
+    fn window_rejects_bad_counts() {
+        for sql in [
+            "SELECT 1 LIMIT -1",
+            "SELECT 1 LIMIT 1 OFFSET -2",
+            "SELECT 1 LIMIT 1.5",
+            "SELECT 1 LIMIT 'ten'",
+            "SELECT 1 LIMIT NULL",
+            "SELECT 1 OFFSET 2.0",
+        ] {
+            assert!(
+                matches!(Window::new(&select(sql)), Err(EngineError::Invalid(_))),
+                "{sql}"
+            );
+        }
+        assert!(matches!(
+            Window::new(&select("SELECT 1 LIMIT nope")),
+            Err(EngineError::Eval(EvalError::NoSuchColumn(_)))
+        ));
+    }
+    fn key(position: usize, descending: bool) -> SortKey {
+        SortKey {
+            source: KeySource::Output(position),
+            descending,
+        }
+    }
+
+    fn text(s: &str) -> Value {
+        Value::Text(s.to_string())
+    }
+
+    #[test]
+    fn keys_order_every_type_with_null_first() {
+        let keys = [key(0, false)];
+        let ladder = [
+            vec![Value::Null],
+            vec![int(-5)],
+            vec![Value::Real(0.5)],
+            vec![int(1)],
+            vec![text("a")],
+            vec![text("b")],
+            vec![Value::Blob(vec![0])],
+        ];
+        for pair in ladder.windows(2) {
+            assert_eq!(compare_keys(&keys, &pair[0], &pair[1]), Ordering::Less);
+            assert_eq!(compare_keys(&keys, &pair[1], &pair[0]), Ordering::Greater);
+        }
+    }
+
+    #[test]
+    fn descending_keys_reverse_the_order_and_put_null_last() {
+        let keys = [key(0, true)];
+        assert_eq!(
+            compare_keys(&keys, &[Value::Null], &[int(1)]),
+            Ordering::Greater
+        );
+        assert_eq!(compare_keys(&keys, &[int(2)], &[int(1)]), Ordering::Less);
+    }
+
+    #[test]
+    fn later_keys_break_ties_and_full_ties_are_equal() {
+        let keys = [key(0, false), key(1, true)];
+        assert_eq!(
+            compare_keys(&keys, &[int(1), int(5)], &[int(1), int(9)]),
+            Ordering::Greater
+        );
+        assert_eq!(
+            compare_keys(&keys, &[int(1), int(5)], &[int(2), int(0)]),
+            Ordering::Less
+        );
+        assert_eq!(
+            compare_keys(&keys, &[int(1), int(5)], &[int(1), int(5)]),
+            Ordering::Equal
+        );
+    }
+    fn keys(sql: &str) -> Result<Vec<SortKey>, EngineError> {
+        let select = select(sql);
+        let scope = Scope::for_table("t", ["id", "name", "score"]);
+        let projection = Projection::new(&select.items, &scope)?;
+        projection.sort_keys(&select.order_by, &scope)
+    }
+
+    fn column(table: Option<&str>, name: &str) -> Expr {
+        Expr::Column {
+            table: table.map(str::to_string),
+            name: name.to_string(),
+        }
+    }
+
+    #[test]
+    fn names_and_aliases_sort_by_the_output_column() {
+        let found = keys("SELECT name, score AS s FROM t ORDER BY s DESC, NAME").unwrap();
+        assert_eq!(
+            found,
+            [
+                SortKey {
+                    source: KeySource::Output(1),
+                    descending: true
+                },
+                SortKey {
+                    source: KeySource::Output(0),
+                    descending: false
+                },
+            ]
+        );
+    }
+
+    #[test]
+    fn an_alias_wins_over_a_source_column_of_the_same_name() {
+        let found = keys("SELECT -id AS name FROM t ORDER BY name").unwrap();
+        assert_eq!(found[0].source, KeySource::Output(0));
+    }
+
+    #[test]
+    fn positions_count_from_one() {
+        let found = keys("SELECT id, name FROM t ORDER BY 2, 1 DESC").unwrap();
+        assert_eq!(found[0].source, KeySource::Output(1));
+        assert_eq!(found[1].source, KeySource::Output(0));
+        for sql in ["SELECT id FROM t ORDER BY 0", "SELECT id FROM t ORDER BY 2"] {
+            assert!(matches!(keys(sql), Err(EngineError::Invalid(_))), "{sql}");
+        }
+    }
+
+    #[test]
+    fn other_terms_read_the_source_row() {
+        let found = keys("SELECT id FROM t ORDER BY score, t.name, id + 1").unwrap();
+        assert_eq!(found[0].source, KeySource::Expr(column(None, "score")));
+        assert_eq!(found[1].source, KeySource::Expr(column(Some("t"), "name")));
+        assert!(matches!(
+            found[2].source,
+            KeySource::Expr(Expr::Binary { .. })
+        ));
+    }
+
+    #[test]
+    fn unknown_columns_are_reported() {
+        assert!(matches!(
+            keys("SELECT id FROM t ORDER BY nope"),
+            Err(EngineError::Eval(EvalError::NoSuchColumn(_)))
+        ));
+        assert!(matches!(
+            keys("SELECT id FROM t ORDER BY nope + 1"),
+            Err(EngineError::Eval(EvalError::NoSuchColumn(_)))
+        ));
+    }
+    fn sorted(sql: &str, rows: &[Row]) -> Vec<Row> {
+        let select = select(sql);
+        let scope = Scope::for_table("t", ["id", "name", "score"]);
+        let projection = Projection::new(&select.items, &scope).unwrap();
+        let keys = projection.sort_keys(&select.order_by, &scope).unwrap();
+        projection.apply_sorted(&keys, &scope, rows).unwrap()
+    }
+
+    fn people() -> Vec<Row> {
+        vec![
+            vec![int(1), text("Ada"), int(30)],
+            vec![int(2), text("Grace"), Value::Null],
+            vec![int(3), text("Linus"), int(30)],
+            vec![int(4), text("Barbara"), int(10)],
+        ]
+    }
+
+    fn ids(rows: &[Row]) -> Vec<i64> {
+        firsts(rows)
+    }
+
+    #[test]
+    fn rows_sort_by_one_key_in_either_direction() {
+        let up = sorted("SELECT id, score FROM t ORDER BY score", &people());
+        assert_eq!(ids(&up), [2, 4, 1, 3]);
+        let down = sorted("SELECT id, score FROM t ORDER BY score DESC", &people());
+        assert_eq!(ids(&down), [1, 3, 4, 2]);
+    }
+
+    #[test]
+    fn ties_keep_source_order_and_later_keys_break_them() {
+        let by_score = sorted("SELECT id FROM t ORDER BY score", &people());
+        assert_eq!(ids(&by_score), [2, 4, 1, 3]);
+        let then_name = sorted("SELECT id FROM t ORDER BY score DESC, name DESC", &people());
+        assert_eq!(ids(&then_name), [3, 1, 4, 2]);
+    }
+
+    #[test]
+    fn rows_sort_by_expressions_and_unselected_columns() {
+        let by_name = sorted("SELECT id FROM t ORDER BY name", &people());
+        assert_eq!(ids(&by_name), [1, 4, 2, 3]);
+        let by_math = sorted("SELECT id FROM t ORDER BY 100 - id * 10", &people());
+        assert_eq!(ids(&by_math), [4, 3, 2, 1]);
+    }
+
+    #[test]
+    fn no_order_by_keeps_source_order() {
+        let rows = sorted("SELECT id FROM t", &people());
+        assert_eq!(ids(&rows), [1, 2, 3, 4]);
+    }
 }
