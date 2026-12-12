@@ -155,6 +155,9 @@ impl Total {
 pub struct Accumulator {
     kind: Kind,
     state: State,
+    /// For `DISTINCT` calls: the non-null values, held until `finish` so
+    /// each distinct value is folded in once.
+    distinct: Option<Vec<Value>>,
 }
 
 #[derive(Debug, Clone, PartialEq)]
@@ -176,6 +179,7 @@ impl Accumulator {
         Accumulator {
             kind: call.kind,
             state,
+            distinct: call.distinct.then(Vec::new),
         }
     }
 
@@ -186,6 +190,16 @@ impl Accumulator {
         if value.is_null() && self.kind != Kind::CountStar {
             return Ok(());
         }
+        match &mut self.distinct {
+            Some(seen) => {
+                seen.push(value.clone());
+                Ok(())
+            }
+            None => self.fold(value),
+        }
+    }
+
+    fn fold(&mut self, value: &Value) -> Result<(), EvalError> {
         match &mut self.state {
             State::Count(count) => *count += 1,
             State::Total(total) => {
@@ -206,8 +220,16 @@ impl Accumulator {
 
     /// The result for the rows added so far. `SUM` stays an integer unless
     /// a real was added, and fails if the integers overflow. `AVG` is
-    /// always a real.
-    pub fn finish(self) -> Result<Value, EvalError> {
+    /// always a real. With `DISTINCT`, values that compare equal count once,
+    /// so an integer and the real with the same value are one value.
+    pub fn finish(mut self) -> Result<Value, EvalError> {
+        if let Some(mut seen) = self.distinct.take() {
+            seen.sort_by(Value::compare);
+            seen.dedup_by(|a, b| a.compare(b) == Ordering::Equal);
+            for value in &seen {
+                self.fold(value)?;
+            }
+        }
         Ok(match self.state {
             State::Count(count) => Value::Integer(count),
             State::Extreme(best, _) => best.unwrap_or(Value::Null),
@@ -402,5 +424,36 @@ mod tests {
             ));
         }
         assert_eq!(fold("min(x)", &[text("a")]), text("a"));
+    }
+
+    #[test]
+    fn distinct_folds_each_value_once() {
+        let values = [
+            int(2),
+            int(2),
+            Value::Null,
+            int(3),
+            Value::Real(3.0),
+            int(5),
+        ];
+        assert_eq!(fold("count(distinct x)", &values), int(3));
+        assert_eq!(fold("count(x)", &values), int(5));
+        assert_eq!(fold("sum(distinct x)", &values), int(10));
+        assert_eq!(fold("avg(distinct x)", &values), Value::Real(10.0 / 3.0));
+        assert_eq!(fold("min(distinct x)", &values), int(2));
+        assert_eq!(fold("max(distinct x)", &values), int(5));
+    }
+
+    #[test]
+    fn distinct_text_counts_equal_strings_once() {
+        let words = [text("a"), text("b"), text("a"), text("A")];
+        assert_eq!(fold("count(distinct x)", &words), int(3));
+    }
+
+    #[test]
+    fn distinct_over_nothing_matches_plain_aggregates() {
+        assert_eq!(fold("count(distinct x)", &[Value::Null]), int(0));
+        assert_eq!(fold("sum(distinct x)", &[]), Value::Null);
+        assert_eq!(fold("avg(distinct x)", &[Value::Null]), Value::Null);
     }
 }
