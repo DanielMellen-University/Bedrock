@@ -1,13 +1,15 @@
 use std::{
+    cell::{Cell, RefCell},
     fs,
     io::{self, Write},
     path::PathBuf,
+    rc::Rc,
     sync::atomic::{AtomicUsize, Ordering},
 };
 
 use bedrock::{
     pager::{PAGE_SIZE, Pager},
-    wal::{HEADER_LEN, LogRecord, Record, Wal, WalPager},
+    wal::{HEADER_LEN, LogIo, LogRecord, Page, PageStore, Record, Wal, WalPager},
 };
 
 struct TempDir(PathBuf);
@@ -225,4 +227,290 @@ fn a_database_and_log_work_together_on_real_files() {
         records[1].record,
         Record::PageWrite { page_number: 0, .. }
     ));
+}
+
+// In-memory log and page store that record every write and sync in order.
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum Event {
+    LogWrite,
+    LogSync,
+    PageWrite(u64),
+}
+
+#[derive(Default)]
+struct LogBytes {
+    written: Vec<u8>,
+    durable: Vec<u8>,
+}
+
+struct MemLog {
+    bytes: Rc<RefCell<LogBytes>>,
+    events: Rc<RefCell<Vec<Event>>>,
+    fail_sync: Rc<Cell<bool>>,
+}
+
+impl LogIo for MemLog {
+    fn size(&mut self) -> io::Result<u64> {
+        Ok(self.bytes.borrow().written.len() as u64)
+    }
+
+    fn read_at(&mut self, offset: u64, buf: &mut [u8]) -> io::Result<()> {
+        let bytes = self.bytes.borrow();
+        let start = offset as usize;
+        let slice = bytes
+            .written
+            .get(start..start + buf.len())
+            .ok_or(io::ErrorKind::UnexpectedEof)?;
+        buf.copy_from_slice(slice);
+        Ok(())
+    }
+
+    fn write_at(&mut self, offset: u64, data: &[u8]) -> io::Result<()> {
+        let mut bytes = self.bytes.borrow_mut();
+        let end = offset as usize + data.len();
+        if bytes.written.len() < end {
+            bytes.written.resize(end, 0);
+        }
+        bytes.written[offset as usize..end].copy_from_slice(data);
+        self.events.borrow_mut().push(Event::LogWrite);
+        Ok(())
+    }
+
+    fn set_len(&mut self, len: u64) -> io::Result<()> {
+        self.bytes.borrow_mut().written.truncate(len as usize);
+        Ok(())
+    }
+
+    fn sync(&mut self) -> io::Result<()> {
+        if self.fail_sync.get() {
+            return Err(io::Error::other("disk full"));
+        }
+        let mut bytes = self.bytes.borrow_mut();
+        bytes.durable = bytes.written.clone();
+        self.events.borrow_mut().push(Event::LogSync);
+        Ok(())
+    }
+}
+
+/// Log records that would survive a power cut right now.
+fn durable_records(bytes: &Rc<RefCell<LogBytes>>) -> Vec<LogRecord> {
+    let durable = bytes.borrow().durable.clone();
+    let copy = MemLog {
+        bytes: Rc::new(RefCell::new(LogBytes {
+            written: durable.clone(),
+            durable,
+        })),
+        events: Rc::default(),
+        fail_sync: Rc::default(),
+    };
+    Wal::open_in(copy).unwrap().read_all().unwrap()
+}
+
+struct MemStore {
+    pages: Vec<Box<Page>>,
+    log: Rc<RefCell<LogBytes>>,
+    events: Rc<RefCell<Vec<Event>>>,
+}
+
+impl PageStore for MemStore {
+    fn page_count(&self) -> u64 {
+        self.pages.len() as u64
+    }
+
+    fn read_page(&mut self, number: u64, page: &mut Page) -> io::Result<()> {
+        *page = *self.pages[number as usize];
+        Ok(())
+    }
+
+    fn write_page(&mut self, number: u64, page: &Page) -> io::Result<()> {
+        // The moment a page reaches the store, its log record must already
+        // be in the durable part of the log.
+        let logged = durable_records(&self.log).into_iter().any(|entry| {
+            matches!(
+                entry.record,
+                Record::PageWrite { page_number, ref after, .. }
+                    if page_number == number && **after == *page
+            )
+        });
+        assert!(
+            logged,
+            "page {number} reached the store before its log record was durable"
+        );
+        self.events.borrow_mut().push(Event::PageWrite(number));
+        *self.pages[number as usize] = *page;
+        Ok(())
+    }
+
+    fn sync(&mut self) -> io::Result<()> {
+        Ok(())
+    }
+}
+
+struct Rig {
+    db: WalPager<MemStore, MemLog>,
+    events: Rc<RefCell<Vec<Event>>>,
+    log: Rc<RefCell<LogBytes>>,
+    fail_sync: Rc<Cell<bool>>,
+}
+
+fn rig(pages: u8) -> Rig {
+    let events: Rc<RefCell<Vec<Event>>> = Rc::default();
+    let log: Rc<RefCell<LogBytes>> = Rc::default();
+    let fail_sync: Rc<Cell<bool>> = Rc::default();
+    let wal = Wal::create_in(MemLog {
+        bytes: log.clone(),
+        events: events.clone(),
+        fail_sync: fail_sync.clone(),
+    })
+    .unwrap();
+    let store = MemStore {
+        pages: (0..pages).map(page).collect(),
+        log: log.clone(),
+        events: events.clone(),
+    };
+    events.borrow_mut().clear();
+    Rig {
+        db: WalPager::new(store, wal),
+        events,
+        log,
+        fail_sync,
+    }
+}
+
+#[test]
+fn log_records_are_written_and_synced_before_their_pages() {
+    let mut rig = rig(3);
+    let db = &mut rig.db;
+    db.begin(1).unwrap();
+    db.log_page_write(1, 1, &page(1), &page(50)).unwrap();
+    db.log_page_write(1, 2, &page(2), &page(60)).unwrap();
+    assert_eq!(*rig.events.borrow(), [Event::LogWrite; 3]);
+    assert!(durable_records(&rig.log).is_empty());
+    db.write_page(1, &page(50)).unwrap();
+    db.write_page(2, &page(60)).unwrap();
+    assert_eq!(
+        *rig.events.borrow(),
+        [
+            Event::LogWrite,
+            Event::LogWrite,
+            Event::LogWrite,
+            Event::LogSync,
+            Event::PageWrite(1),
+            Event::PageWrite(2),
+        ]
+    );
+}
+
+#[test]
+fn a_page_with_no_log_record_never_reaches_the_store() {
+    let mut rig = rig(2);
+    let db = &mut rig.db;
+    db.begin(1).unwrap();
+    assert!(db.write_page(0, &page(99)).is_err());
+    db.log_page_write(1, 0, &page(0), &page(10)).unwrap();
+    assert!(db.write_page(0, &page(11)).is_err());
+    assert!(db.write_page(1, &page(10)).is_err());
+    assert!(
+        !rig.events
+            .borrow()
+            .iter()
+            .any(|e| matches!(e, Event::PageWrite(_)))
+    );
+    assert_eq!(*db.store().pages[0], *page(0));
+}
+
+#[test]
+fn a_log_that_cannot_sync_blocks_the_page_write() {
+    let mut rig = rig(1);
+    let db = &mut rig.db;
+    db.begin(1).unwrap();
+    db.log_page_write(1, 0, &page(0), &page(70)).unwrap();
+    rig.fail_sync.set(true);
+    assert!(db.write_page(0, &page(70)).is_err());
+    assert_eq!(db.flushed_lsn(), 0);
+    assert!(
+        !rig.events
+            .borrow()
+            .iter()
+            .any(|e| matches!(e, Event::PageWrite(_)))
+    );
+    assert_eq!(*db.store().pages[0], *page(0));
+    rig.fail_sync.set(false);
+    db.write_page(0, &page(70)).unwrap();
+    assert_eq!(db.flushed_lsn(), 2);
+    assert_eq!(*db.store().pages[0], *page(70));
+}
+
+#[test]
+fn a_crash_before_the_sync_loses_the_change_on_both_sides() {
+    let mut rig = rig(1);
+    rig.db.begin(1).unwrap();
+    rig.db.log_page_write(1, 0, &page(0), &page(80)).unwrap();
+    // Power cut here: the record is written but was never synced.
+    assert!(durable_records(&rig.log).is_empty());
+    assert_eq!(*rig.db.store().pages[0], *page(0));
+}
+
+#[test]
+fn a_crash_after_the_page_write_finds_its_record_with_both_images() {
+    let mut rig = rig(2);
+    rig.db.begin(7).unwrap();
+    rig.db.log_page_write(7, 1, &page(1), &page(90)).unwrap();
+    rig.db.write_page(1, &page(90)).unwrap();
+    // Power cut before the commit record: recovery has to undo page 1.
+    let records = durable_records(&rig.log);
+    assert_eq!(
+        records.iter().map(|r| r.lsn).collect::<Vec<_>>(),
+        [1, 2],
+        "begin and the page change"
+    );
+    assert_eq!(
+        records[1].record,
+        Record::PageWrite {
+            tx_id: 7,
+            page_number: 1,
+            before: page(1),
+            after: page(90),
+        }
+    );
+    assert_eq!(*rig.db.store().pages[1], *page(90));
+}
+
+#[test]
+fn every_change_in_a_long_transaction_has_a_record_before_its_page() {
+    let mut rig = rig(4);
+    let db = &mut rig.db;
+    db.begin(1).unwrap();
+    let mut current: Vec<Box<Page>> = (0..4).map(page).collect();
+    for step in 0..40u8 {
+        let number = u64::from(step % 4);
+        let after = page(100 + step);
+        db.log_page_write(1, number, &current[number as usize], &after)
+            .unwrap();
+        db.write_page(number, &after).unwrap();
+        current[number as usize] = after;
+    }
+    db.commit(1).unwrap();
+    let records = durable_records(&rig.log);
+    let writes = records
+        .iter()
+        .filter(|r| matches!(r.record, Record::PageWrite { .. }))
+        .count();
+    assert_eq!(writes, 40);
+    assert_eq!(records.len(), 42);
+    assert!(
+        records
+            .windows(2)
+            .all(|pair| pair[1].lsn == pair[0].lsn + 1)
+    );
+    let events = rig.events.borrow();
+    let page_writes = events
+        .iter()
+        .filter(|e| matches!(e, Event::PageWrite(_)))
+        .count();
+    assert_eq!(page_writes, 40);
+    for (number, expected) in current.iter().enumerate() {
+        assert_eq!(*db.store().pages[number], **expected);
+    }
 }
