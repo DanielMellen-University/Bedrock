@@ -8,7 +8,7 @@
 use std::{collections::HashSet, fmt, io, path::Path};
 
 use crate::{
-    ast::{Insert, Select, Statement},
+    ast::{Insert, Select, Statement, Update},
     catalog::{Catalog, CatalogError, TableSchema},
     eval::{EvalError, Scope, eval},
     pager::Pager,
@@ -205,7 +205,7 @@ impl Database {
             }
             Statement::Insert(insert) => self.insert(insert),
             Statement::Select(select) => Ok(ExecResult::Rows(self.select(select)?)),
-            Statement::Update(_) => Err(EngineError::Unsupported("UPDATE".into())),
+            Statement::Update(update) => self.update(update),
             Statement::Delete(_) => Err(EngineError::Unsupported("DELETE".into())),
             Statement::CreateIndex(_) => Err(EngineError::Unsupported("CREATE INDEX".into())),
             Statement::DropIndex { .. } => Err(EngineError::Unsupported("DROP INDEX".into())),
@@ -414,6 +414,47 @@ fn scope_for(schema: &TableSchema, name: &str) -> Scope {
         name,
         schema.columns.iter().map(|column| column.name.as_str()),
     )
+}
+
+impl Database {
+    /// Apply `SET` to each matching row. Every assignment reads the row as it
+    /// was before the statement, so `SET a = b, b = a` swaps the two.
+    fn update(&mut self, stmt: &Update) -> Result<ExecResult, EngineError> {
+        let schema = self.schema(&stmt.table)?;
+        let scope = scope_for(&schema, &schema.name);
+        let names: Vec<&str> = stmt
+            .assignments
+            .iter()
+            .map(|(name, _)| name.as_str())
+            .collect();
+        let targets = column_positions(&schema, &names)?;
+        for expr in stmt
+            .where_clause
+            .iter()
+            .chain(stmt.assignments.iter().map(|(_, expr)| expr))
+        {
+            query::check(expr, &scope)?;
+        }
+        let mut rows = self.rows(&schema)?;
+        let mut count = 0;
+        for row in &mut rows {
+            if !query::matches(stmt.where_clause.as_ref(), &scope, row)? {
+                continue;
+            }
+            let mut changed = row.clone();
+            for (&index, (_, expr)) in targets.iter().zip(&stmt.assignments) {
+                changed[index] = eval(expr, &scope, row)?;
+            }
+            *row = coerce(&schema, changed)?;
+            count += 1;
+        }
+        if count > 0 {
+            check_unique(&schema, rows.iter())?;
+            let root = self.root(&schema)?;
+            table::rewrite(&mut self.pager, root, &rows)?;
+        }
+        Ok(ExecResult::Updated(count))
+    }
 }
 
 #[cfg(test)]
@@ -672,5 +713,49 @@ mod tests {
             db.query("SELECT * FROM missing"),
             Err(EngineError::Catalog(CatalogError::NoSuchTable(_)))
         ));
+    }
+
+    #[test]
+    fn update_changes_matching_rows_and_keeps_keys_unique() {
+        let temp = TempDir::new();
+        let mut db = Database::create(temp.db()).unwrap();
+        run(
+            &mut db,
+            "CREATE TABLE t (id INTEGER PRIMARY KEY, a INTEGER, b INTEGER NOT NULL)",
+        );
+        run(
+            &mut db,
+            "INSERT INTO t VALUES (1, 10, 100), (2, 20, 200), (3, NULL, 300)",
+        );
+        assert_eq!(
+            run(&mut db, "UPDATE t SET a = b, b = a + 1 WHERE id = 1"),
+            ExecResult::Updated(1)
+        );
+        assert_eq!(
+            run(&mut db, "UPDATE t SET b = b + 1 WHERE a > 50"),
+            ExecResult::Updated(1)
+        );
+        assert_eq!(
+            run(&mut db, "UPDATE t SET b = 0 WHERE a = 999"),
+            ExecResult::Updated(0)
+        );
+        assert!(matches!(
+            db.execute_sql("UPDATE t SET id = 2 WHERE id = 1"),
+            Err(EngineError::Constraint(_))
+        ));
+        assert!(matches!(
+            db.execute_sql("UPDATE t SET b = a WHERE id = 3"),
+            Err(EngineError::Type { .. })
+        ));
+        assert!(db.execute_sql("UPDATE t SET nope = 1").is_err());
+        assert_eq!(run(&mut db, "UPDATE t SET a = -a"), ExecResult::Updated(3));
+        assert_eq!(
+            db.query("SELECT a, b FROM t").unwrap().rows,
+            vec![
+                vec![Value::Integer(-100), Value::Integer(12)],
+                vec![Value::Integer(-20), Value::Integer(200)],
+                vec![Value::Null, Value::Integer(300)],
+            ]
+        );
     }
 }
