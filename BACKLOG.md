@@ -8,7 +8,7 @@ Items are ranked from highest priority. Agents claim the lowest-numbered open it
 4. **B-tree lookup and insert.** Leaf and internal node layout, search, insert with leaf splits. Done when 10,000 random keys insert and every one is found in sorted order.
 5. **B-tree delete and rebalance.** Delete keys, merge or borrow from sibling nodes. Done when deleting half the keys keeps the tree balanced and the rest findable.
 6. **Write-ahead log (done).** Every change is appended to the log before its page is written. Done when the log holds a record for each change, and a test proves log-before-page order.
-7. **Crash recovery.** Redo committed transactions and undo unfinished ones when the file reopens. Done when a test kills the process at random points during writes and reopen always shows only committed data.
+7. **Crash recovery (done).** Redo committed transactions and undo unfinished ones when the file reopens. Done when a test kills the process at random points during writes and reopen always shows only committed data.
 8. **SQL lexer and parser (done).** Turns SQL text into a syntax tree for the supported statements. Done when each supported statement parses, and bad SQL gives an error with line and column.
 9. **Catalog and types.** Stores table and index definitions inside the database; INTEGER, REAL, TEXT, BLOB. Done when CREATE TABLE survives a reopen and its columns are listed correctly.
 10. **Basic statements and CLI shell.** INSERT, SELECT with WHERE, UPDATE, DELETE, plus an interactive shell. Done when a shell script of these statements prints the expected rows.
