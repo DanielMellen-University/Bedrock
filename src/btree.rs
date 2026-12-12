@@ -21,7 +21,7 @@
 //! The tree reads and writes through the pool, so changes reach the file when
 //! the pool is flushed. Writes do not go through the write-ahead log yet.
 
-use std::{fmt, io, ops::Bound};
+use std::{collections::HashSet, fmt, io, ops::Bound};
 
 use crate::{
     buffer_pool::{BufferPool, Page},
@@ -397,6 +397,16 @@ fn before_end(key: &[u8], end: Bound<&[u8]>) -> bool {
     }
 }
 
+/// Page counts and height reported by [`BTree::check`].
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct TreeShape {
+    /// Levels from the root to the leaves; a tree that is one leaf has 1.
+    pub height: usize,
+    pub internal_pages: usize,
+    pub leaf_pages: usize,
+    pub entries: usize,
+}
+
 /// A handle to one B-tree, named by its root page.
 ///
 /// The handle holds no pages itself. Every call reads and writes through the
@@ -537,6 +547,83 @@ impl BTree {
     /// Every entry in key order.
     pub fn entries(&self, pool: &mut BufferPool) -> Result<Vec<Entry>, BTreeError> {
         self.range(pool, Bound::Unbounded, Bound::Unbounded)
+    }
+
+    /// Walk the whole tree and check its invariants: keys sorted and inside
+    /// the range their parent gives them, every leaf at the same depth, no
+    /// empty leaf below the root, no page reached twice, and the leaf links
+    /// visiting every leaf from left to right.
+    pub fn check(&self, pool: &mut BufferPool) -> Result<TreeShape, BTreeError> {
+        let mut walk = Walk::default();
+        walk.visit(pool, self.root, None, None, 1)?;
+        for pair in walk.leaves.windows(2) {
+            if pair[0].1 != pair[1].0 {
+                return corrupt(pair[0].0, "leaf link skips the next leaf");
+            }
+        }
+        let (last, link) = *walk.leaves.last().expect("a tree has a leaf");
+        if link != NO_PAGE {
+            return corrupt(last, "last leaf links to another page");
+        }
+        walk.shape.height = walk.leaf_depth.expect("a tree has a leaf");
+        Ok(walk.shape)
+    }
+}
+
+#[derive(Default)]
+struct Walk {
+    shape: TreeShape,
+    /// Each leaf in key order, with its link.
+    leaves: Vec<(u64, u64)>,
+    seen: HashSet<u64>,
+    leaf_depth: Option<usize>,
+}
+
+impl Walk {
+    fn visit(
+        &mut self,
+        pool: &mut BufferPool,
+        number: u64,
+        low: Option<&[u8]>,
+        high: Option<&[u8]>,
+        depth: usize,
+    ) -> Result<(), BTreeError> {
+        if depth > MAX_DEPTH || !self.seen.insert(number) {
+            return corrupt(number, "page is reached twice");
+        }
+        let inside =
+            |key: &[u8]| low.is_none_or(|low| key >= low) && high.is_none_or(|high| key < high);
+        match read_node(pool, number)? {
+            Node::Leaf { entries, next } => {
+                if entries.is_empty() && depth > 1 {
+                    return corrupt(number, "leaf below the root is empty");
+                }
+                if !entries.iter().all(|(key, _)| inside(key)) {
+                    return corrupt(number, "key is outside its parent's range");
+                }
+                if *self.leaf_depth.get_or_insert(depth) != depth {
+                    return corrupt(number, "leaves are at different depths");
+                }
+                self.shape.leaf_pages += 1;
+                self.shape.entries += entries.len();
+                self.leaves.push((number, next));
+            }
+            Node::Internal { first, cells } => {
+                if !cells.iter().all(|(key, _)| inside(key)) {
+                    return corrupt(number, "key is outside its parent's range");
+                }
+                self.shape.internal_pages += 1;
+                let mut child = first;
+                let mut child_low = low;
+                for (key, next_child) in &cells {
+                    self.visit(pool, child, child_low, Some(key), depth + 1)?;
+                    child = *next_child;
+                    child_low = Some(key);
+                }
+                self.visit(pool, child, child_low, high, depth + 1)?;
+            }
+        }
+        Ok(())
     }
 }
 
@@ -839,5 +926,81 @@ mod tests {
             keys(Included(0), Included(299), &mut pool),
             (0..300).collect::<Vec<_>>()
         );
+    }
+
+    #[test]
+    fn check_reports_the_shape() {
+        let temp = TempDir::new();
+        let mut pool = temp.pool();
+        let tree = BTree::create(&mut pool).unwrap();
+        assert_eq!(
+            tree.check(&mut pool).unwrap(),
+            TreeShape {
+                height: 1,
+                internal_pages: 0,
+                leaf_pages: 1,
+                entries: 0
+            }
+        );
+        for n in 0..5u8 {
+            tree.insert(&mut pool, &[n], &[n; MAX_ENTRY_LEN - 1])
+                .unwrap();
+        }
+        assert_eq!(
+            tree.check(&mut pool).unwrap(),
+            TreeShape {
+                height: 2,
+                internal_pages: 1,
+                leaf_pages: 2,
+                entries: 5
+            }
+        );
+    }
+
+    #[test]
+    fn check_catches_broken_links_and_misplaced_keys() {
+        let temp = TempDir::new();
+        let mut pool = temp.pool();
+        let tree = BTree::create(&mut pool).unwrap();
+        for n in 0..200u16 {
+            tree.insert(&mut pool, &n.to_be_bytes(), &[0; 60]).unwrap();
+        }
+        let Node::Internal { first, cells } = read_node(&mut pool, tree.root()).unwrap() else {
+            panic!("root should be internal");
+        };
+
+        let Node::Leaf { entries, .. } = read_node(&mut pool, first).unwrap() else {
+            panic!("child should be a leaf");
+        };
+        let saved = *pool.read_page(first).unwrap();
+        write_node(
+            &mut pool,
+            first,
+            &Node::Leaf {
+                entries: entries.clone(),
+                next: NO_PAGE,
+            },
+        )
+        .unwrap();
+        let error = tree.check(&mut pool).unwrap_err().to_string();
+        assert!(error.contains("leaf link"), "{error}");
+        *pool.edit_page(first).unwrap() = saved;
+        tree.check(&mut pool).unwrap();
+
+        let mut moved = entries;
+        moved.push((cells[0].0.clone(), vec![]));
+        moved.sort();
+        moved.dedup_by(|a, b| a.0 == b.0);
+        write_node(
+            &mut pool,
+            first,
+            &Node::Leaf {
+                entries: moved,
+                next: cells[0].1,
+            },
+        )
+        .unwrap();
+        let error = tree.check(&mut pool).unwrap_err().to_string();
+        assert!(error.contains("outside its parent's range"), "{error}");
     }
 }
