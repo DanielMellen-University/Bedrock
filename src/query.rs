@@ -2,7 +2,8 @@
 //!
 //! A query runs as a short pipeline: the source rows, then the rows the
 //! `WHERE` clause accepts, then the select list computed for each of them.
-//! Sorting and grouping fit between the filter and the projection.
+//! Rows are sorted as they are projected, and `OFFSET` and `LIMIT` then cut
+//! the sorted rows. Grouping will fit between the filter and the projection.
 
 use std::cmp::Ordering;
 
@@ -36,10 +37,6 @@ pub fn check_supported(select: &Select) -> Result<(), EngineError> {
         "JOIN"
     } else if !select.group_by.is_empty() || select.having.is_some() {
         "GROUP BY"
-    } else if !select.order_by.is_empty() {
-        "ORDER BY"
-    } else if select.limit.is_some() || select.offset.is_some() {
-        "LIMIT"
     } else if select.distinct {
         "SELECT DISTINCT"
     } else {
@@ -304,14 +301,13 @@ pub fn compare_keys(keys: &[SortKey], a: &[Value], b: &[Value]) -> Ordering {
 /// Run a supported `SELECT` over its source rows.
 pub fn run(select: &Select, source: Source) -> Result<QueryResult, EngineError> {
     let projection = Projection::new(&select.items, &source.scope)?;
+    let keys = projection.sort_keys(&select.order_by, &source.scope)?;
+    let window = Window::new(select)?;
     let rows = filter(select.where_clause.as_ref(), &source.scope, source.rows)?;
-    let rows = rows
-        .iter()
-        .map(|row| projection.apply(&source.scope, row))
-        .collect::<Result<_, _>>()?;
+    let rows = projection.apply_sorted(&keys, &source.scope, &rows)?;
     Ok(QueryResult {
         columns: projection.names(),
-        rows,
+        rows: window.apply(rows),
     })
 }
 
