@@ -121,9 +121,7 @@ impl Header {
             return Err(invalid_data("unsupported log page size"));
         }
         let stored = u32::from_le_bytes(bytes[HEADER_CRC_AT..].try_into().expect("four bytes"));
-        if stored != crc32(&bytes[..HEADER_CRC_AT])
-            || bytes[16..HEADER_CRC_AT].iter().any(|&b| b != 0)
-        {
+        if stored != crc32(&bytes[..HEADER_CRC_AT]) {
             return Err(invalid_data("log header checksum mismatch"));
         }
         Ok(Self { version, page_size })
@@ -168,6 +166,120 @@ impl LogIo for File {
 
     fn sync(&mut self) -> io::Result<()> {
         self.sync_all()
+    }
+}
+
+/// One full data page.
+pub type Page = [u8; PAGE_SIZE];
+
+const KIND_BEGIN: u8 = 1;
+const KIND_PAGE_WRITE: u8 = 2;
+const KIND_COMMIT: u8 = 3;
+const KIND_ABORT: u8 = 4;
+
+const TX_LEN: usize = 8;
+const PAGE_WRITE_LEN: usize = 1 + TX_LEN + 8 + 2 * PAGE_SIZE;
+
+/// What a log record says happened.
+///
+/// A page write stores the whole page before and after the change. Redo
+/// copies `after` back into the page, undo copies `before`.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum Record {
+    Begin {
+        tx_id: u64,
+    },
+    PageWrite {
+        tx_id: u64,
+        page_number: u64,
+        before: Box<Page>,
+        after: Box<Page>,
+    },
+    Commit {
+        tx_id: u64,
+    },
+    Abort {
+        tx_id: u64,
+    },
+}
+
+impl Record {
+    /// The transaction this record belongs to.
+    pub fn tx_id(&self) -> u64 {
+        match self {
+            Self::Begin { tx_id }
+            | Self::PageWrite { tx_id, .. }
+            | Self::Commit { tx_id }
+            | Self::Abort { tx_id } => *tx_id,
+        }
+    }
+
+    /// Serialize the record without its frame.
+    pub fn encode(&self) -> Vec<u8> {
+        let mut bytes = Vec::with_capacity(match self {
+            Self::PageWrite { .. } => PAGE_WRITE_LEN,
+            _ => 1 + TX_LEN,
+        });
+        match self {
+            Self::Begin { tx_id } => {
+                bytes.push(KIND_BEGIN);
+                bytes.extend_from_slice(&tx_id.to_le_bytes());
+            }
+            Self::PageWrite {
+                tx_id,
+                page_number,
+                before,
+                after,
+            } => {
+                bytes.push(KIND_PAGE_WRITE);
+                bytes.extend_from_slice(&tx_id.to_le_bytes());
+                bytes.extend_from_slice(&page_number.to_le_bytes());
+                bytes.extend_from_slice(&before[..]);
+                bytes.extend_from_slice(&after[..]);
+            }
+            Self::Commit { tx_id } => {
+                bytes.push(KIND_COMMIT);
+                bytes.extend_from_slice(&tx_id.to_le_bytes());
+            }
+            Self::Abort { tx_id } => {
+                bytes.push(KIND_ABORT);
+                bytes.extend_from_slice(&tx_id.to_le_bytes());
+            }
+        }
+        bytes
+    }
+
+    /// Parse a payload produced by [`Record::encode`].
+    pub fn decode(bytes: &[u8]) -> io::Result<Self> {
+        let Some((&kind, rest)) = bytes.split_first() else {
+            return Err(invalid_data("empty log record"));
+        };
+        let expected = match kind {
+            KIND_BEGIN | KIND_COMMIT | KIND_ABORT => 1 + TX_LEN,
+            KIND_PAGE_WRITE => PAGE_WRITE_LEN,
+            _ => return Err(invalid_data("unknown log record kind")),
+        };
+        if bytes.len() != expected {
+            return Err(invalid_data("log record has the wrong length"));
+        }
+        let tx_id = u64::from_le_bytes(rest[..TX_LEN].try_into().expect("eight bytes"));
+        Ok(match kind {
+            KIND_BEGIN => Self::Begin { tx_id },
+            KIND_COMMIT => Self::Commit { tx_id },
+            KIND_ABORT => Self::Abort { tx_id },
+            _ => {
+                let page_number =
+                    u64::from_le_bytes(rest[TX_LEN..TX_LEN + 8].try_into().expect("eight bytes"));
+                let images = &rest[TX_LEN + 8..];
+                let (before, after) = images.split_at(PAGE_SIZE);
+                Self::PageWrite {
+                    tx_id,
+                    page_number,
+                    before: Box::new(before.try_into().expect("one page")),
+                    after: Box::new(after.try_into().expect("one page")),
+                }
+            }
+        })
     }
 }
 
@@ -272,5 +384,92 @@ mod tests {
         LogIo::set_len(&mut file, 5).unwrap();
         assert_eq!(LogIo::size(&mut file).unwrap(), 5);
         assert!(file.read_at(0, &mut buf).is_err());
+    }
+
+    fn sample_page(seed: u8) -> Box<Page> {
+        Box::new(std::array::from_fn(|i| {
+            (i as u8).wrapping_mul(seed).wrapping_add(seed)
+        }))
+    }
+
+    #[test]
+    fn records_round_trip_through_their_payload_encoding() {
+        let records = [
+            Record::Begin { tx_id: 7 },
+            Record::PageWrite {
+                tx_id: 7,
+                page_number: u64::MAX,
+                before: sample_page(3),
+                after: sample_page(5),
+            },
+            Record::Commit { tx_id: u64::MAX },
+            Record::Abort { tx_id: 0 },
+        ];
+        for record in records {
+            let bytes = record.encode();
+            assert!(bytes.len() <= PAGE_WRITE_LEN);
+            assert_eq!(Record::decode(&bytes).unwrap(), record);
+        }
+    }
+
+    #[test]
+    fn payload_layout_is_stable() {
+        let bytes = Record::Commit { tx_id: 0x0102 }.encode();
+        assert_eq!(bytes, [3, 2, 1, 0, 0, 0, 0, 0, 0]);
+        let write = Record::PageWrite {
+            tx_id: 1,
+            page_number: 2,
+            before: Box::new([0xaa; PAGE_SIZE]),
+            after: Box::new([0xbb; PAGE_SIZE]),
+        }
+        .encode();
+        assert_eq!(write.len(), 17 + 2 * PAGE_SIZE);
+        assert_eq!(
+            &write[..17],
+            [2, 1, 0, 0, 0, 0, 0, 0, 0, 2, 0, 0, 0, 0, 0, 0, 0]
+        );
+        assert!(write[17..17 + PAGE_SIZE].iter().all(|&b| b == 0xaa));
+        assert!(write[17 + PAGE_SIZE..].iter().all(|&b| b == 0xbb));
+    }
+
+    #[test]
+    fn decode_rejects_malformed_payloads() {
+        let write = Record::PageWrite {
+            tx_id: 1,
+            page_number: 2,
+            before: sample_page(1),
+            after: sample_page(2),
+        }
+        .encode();
+        let mut unknown_kind = write.clone();
+        unknown_kind[0] = 9;
+        for bad in [
+            Vec::new(),
+            vec![0],
+            vec![1, 0, 0],
+            Record::Begin { tx_id: 1 }.encode()[..8].to_vec(),
+            write[..write.len() - 1].to_vec(),
+            [write.clone(), vec![0]].concat(),
+            unknown_kind,
+        ] {
+            assert_eq!(
+                Record::decode(&bad).unwrap_err().kind(),
+                io::ErrorKind::InvalidData
+            );
+        }
+    }
+
+    #[test]
+    fn tx_id_reads_every_variant() {
+        assert_eq!(Record::Begin { tx_id: 1 }.tx_id(), 1);
+        assert_eq!(Record::Commit { tx_id: 2 }.tx_id(), 2);
+        assert_eq!(Record::Abort { tx_id: 3 }.tx_id(), 3);
+        let write = Record::PageWrite {
+            tx_id: 4,
+            page_number: 0,
+            before: sample_page(1),
+            after: sample_page(1),
+        };
+        assert_eq!(write.tx_id(), 4);
     }
 }
