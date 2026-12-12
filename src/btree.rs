@@ -703,4 +703,29 @@ mod tests {
             assert!(left <= BODY_MAX && total - left <= BODY_MAX, "{lens:?}");
         }
     }
+
+    #[test]
+    fn internal_nodes_split_as_the_tree_grows_past_two_levels() {
+        let temp = TempDir::new();
+        let mut pool = temp.pool();
+        let tree = BTree::create(&mut pool).unwrap();
+        // Keys this long fit four to a leaf and four to an internal node, so
+        // a few dozen inserts need internal splits.
+        let key = |n: u16| {
+            let mut key = vec![0; MAX_KEY_LEN];
+            key[..2].copy_from_slice(&n.to_be_bytes());
+            key
+        };
+        for n in (0..120).rev() {
+            tree.insert(&mut pool, &key(n), &n.to_le_bytes()).unwrap();
+        }
+        assert!(height(&mut pool, tree) >= 4);
+        for n in 0..120 {
+            assert_eq!(
+                tree.get(&mut pool, &key(n)).unwrap(),
+                Some(n.to_le_bytes().to_vec())
+            );
+        }
+        assert_eq!(tree.get(&mut pool, &key(120)).unwrap(), None);
+    }
 }
