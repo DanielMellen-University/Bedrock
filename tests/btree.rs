@@ -4,6 +4,7 @@ use std::{
     collections::BTreeMap,
     fs,
     num::NonZeroUsize,
+    ops::Bound,
     path::PathBuf,
     sync::atomic::{AtomicUsize, Ordering},
 };
@@ -316,4 +317,32 @@ fn missing_keys_are_not_found_on_any_side() {
         tree.get(&mut pool, &[&stored[..], &[0]].concat()).unwrap(),
         None
     );
+}
+
+#[test]
+fn ranges_match_the_reference_map() {
+    let temp = TempDir::new();
+    let mut pool = temp.create(16);
+    let mut rng = Rng(0xfeed);
+    let keys = numbered((0..3000).map(|_| rng.next() % 10_000));
+    let (tree, oracle) = insert_and_verify(&mut pool, &keys);
+    for _ in 0..300 {
+        let a = rng.next() % 10_500;
+        let b = a + 1 + rng.next() % 2000;
+        let (a, b) = (a.to_be_bytes(), b.to_be_bytes());
+        let bound = |pick: u64, key: &[u8; 8]| match pick % 3 {
+            0 => Bound::Included(key.to_vec()),
+            1 => Bound::Excluded(key.to_vec()),
+            _ => Bound::Unbounded,
+        };
+        let start = bound(rng.next(), &a);
+        let end = bound(rng.next(), &b);
+        let start = start.as_ref().map(Vec::as_slice);
+        let end = end.as_ref().map(Vec::as_slice);
+        let expected: Vec<Entry> = oracle
+            .range::<[u8], _>((start, end))
+            .map(|(k, v)| (k.clone(), v.clone()))
+            .collect();
+        assert_eq!(tree.range(&mut pool, start, end).unwrap(), expected);
+    }
 }
