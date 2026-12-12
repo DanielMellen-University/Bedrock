@@ -139,6 +139,56 @@ and `IF EXISTS` are honored. Dropping a table drops its indexes. Defaults must
 be literals. Catalog writes go straight to the pager and do not use the
 write-ahead log yet.
 
+## SQL engine and shell
+
+`bedrock::engine::Database` opens a database file and runs SQL against it.
+`CREATE TABLE`, `DROP TABLE`, `INSERT`, `SELECT ... WHERE`, `UPDATE` and
+`DELETE` work today.
+
+```rust
+let mut db = Database::open_or_create("shop.db")?;
+db.execute_sql("CREATE TABLE items (id INTEGER PRIMARY KEY, name TEXT, price REAL)")?;
+db.execute_sql("INSERT INTO items VALUES (1, 'lamp', 24.5), (2, 'desk', 180)")?;
+let cheap = db.query("SELECT name FROM items WHERE price < 100")?;
+```
+
+Each table keeps its rows in a chain of pages that starts at the root page
+recorded in the catalog. Rows are stored in insertion order and every query
+scans the whole chain; the B-tree will replace this later. `INSERT` checks
+the column count, the types, `NOT NULL` and every `PRIMARY KEY` and `UNIQUE`
+key before anything is written, and `UPDATE` checks the same for the changed
+rows. Every statement is synced to disk before it returns, so its changes
+survive closing and reopening the file.
+
+Expressions support `=`, `!=`, `<`, `<=`, `>`, `>=`, `AND`, `OR`,
+`NOT`, `IS [NOT] NULL`, `IN`, `BETWEEN`, `LIKE`, `||`, unary minus and
+`+ - * / %`. Comparisons with `NULL` are unknown, and `WHERE` keeps only rows
+whose condition is true. Integer math fails on overflow, and division by zero
+gives `NULL`. Joins, indexes, `ORDER BY`, `LIMIT` and aggregates parse but
+return a "not supported yet" error for now. Statements do not go through the
+write-ahead log yet, and a dropped table's pages are not reused.
+
+The `bedrock` binary is an interactive shell on one file, which it creates if
+needed:
+
+```sh
+cargo run -- shop.db
+```
+
+```text
+bedrock> SELECT id, name FROM items WHERE price < 100;
+id | name
+---+-----
+1  | lamp
+(1 row)
+```
+
+Statements end with a semicolon and may span lines. `.help` lists what is
+supported and `.quit` or `.exit` leaves. Piped input runs as a script with
+no prompts, so `cargo run -- shop.db < setup.sql` works too. A failed
+statement prints an error and the session goes on; a script with any error
+exits with status 1.
+
 ## License
 
 MIT
