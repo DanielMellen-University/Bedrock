@@ -5,7 +5,7 @@ Items are ranked from highest priority. Agents claim the lowest-numbered open it
 1. **Repo setup and design doc (done).** Cargo project, CI (fmt, Clippy, tests) and this plain-English design doc. Done when CI is green on an empty library and the design doc explains pages, the B-tree and the log.
 2. **Database file and pager (done).** Fixed 4 KiB pages, file header, read and write page by number. Done when a test writes pages, reopens the file and reads back the same bytes.
 3. **Buffer pool (done).** Caches pages in memory, tracks dirty pages, evicts with LRU when full. Done when repeated reads of one page hit memory once, and dirty pages reach disk on flush.
-4. **B-tree lookup and insert.** Leaf and internal node layout, search, insert with leaf splits. Done when 10,000 random keys insert and every one is found in sorted order.
+4. **B-tree lookup and insert (done).** Leaf and internal node layout, search, insert with leaf splits. Done when 10,000 random keys insert and every one is found in sorted order.
 5. **B-tree delete and rebalance.** Delete keys, merge or borrow from sibling nodes. Done when deleting half the keys keeps the tree balanced and the rest findable.
 6. **Write-ahead log (done).** Every change is appended to the log before its page is written. Done when the log holds a record for each change, and a test proves log-before-page order.
 7. **Crash recovery (done).** Redo committed transactions and undo unfinished ones when the file reopens. Done when a test kills the process at random points during writes and reopen always shows only committed data.

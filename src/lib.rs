@@ -6,6 +6,7 @@
 
 pub mod aggregate;
 pub mod ast;
+pub mod btree;
 pub mod buffer_pool;
 pub mod catalog;
 pub mod engine;
