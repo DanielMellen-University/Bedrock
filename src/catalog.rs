@@ -19,9 +19,9 @@
 use std::{fmt, io};
 
 use crate::{
-    ast::{CreateIndex, CreateTable, Expr, UnaryOp},
+    ast::{CreateIndex, CreateTable, Expr, Statement, UnaryOp},
     pager::{PAGE_SIZE, Pager},
-    parser::ParseError,
+    parser::{ParseError, parse_statement},
     types::{ColumnType, Value},
     wal::crc32,
 };
@@ -844,6 +844,142 @@ impl Catalog {
     }
 }
 
+type Contents = (Vec<TableSchema>, Vec<IndexSchema>);
+
+impl Catalog {
+    fn contents(&self) -> Contents {
+        (self.tables.clone(), self.indexes.clone())
+    }
+
+    /// Save, and put the old definitions back if the write fails.
+    fn save_or_undo(&mut self, pager: &mut Pager, undo: Contents) -> Result<(), CatalogError> {
+        let result = self.save(pager);
+        if result.is_err() {
+            (self.tables, self.indexes) = undo;
+        }
+        result
+    }
+
+    /// Create a table and save the catalog. Returns `false› when the table
+    /// exists and the statement says `IF NOT EXISTS›.
+    pub fn create_table(
+        &mut self,
+        pager: &mut Pager,
+        stmt: &CreateTable,
+    ) -> Result<bool, CatalogError> {
+        let undo = self.contents();
+        let created = self.add_table(stmt)?;
+        if created {
+            self.save_or_undo(pager, undo)?;
+        }
+        Ok(created)
+    }
+
+    /// Parse one `CREATE TABLE› statement and create the table.
+    pub fn create_table_from_sql(
+        &mut self,
+        pager: &mut Pager,
+        sql: &str,
+    ) -> Result<bool, CatalogError> {
+        match parse_statement(sql)? {
+            Statement::CreateTable(stmt) => self.create_table(pager, &stmt),
+            _ => Err(CatalogError::NotDdl),
+        }
+    }
+
+    /// Create an index and save the catalog. Returns `false› when the index
+    /// exists and the statement says `IF NOT EXISTS›.
+    pub fn create_index(
+        &mut self,
+        pager: &mut Pager,
+        stmt: &CreateIndex,
+    ) -> Result<bool, CatalogError> {
+        let undo = self.contents();
+        let created = self.add_index(stmt)?;
+        if created {
+            self.save_or_undo(pager, undo)?;
+        }
+        Ok(created)
+    }
+
+    /// Drop a table and its indexes, then save the catalog.
+    pub fn drop_table(
+        &mut self,
+        pager: &mut Pager,
+        name: &str,
+        if_exists: bool,
+    ) -> Result<bool, CatalogError> {
+        let undo = self.contents();
+        let dropped = self.remove_table(name, if_exists)?;
+        if dropped {
+            self.save_or_undo(pager, undo)?;
+        }
+        Ok(dropped)
+    }
+
+    /// Drop an index, then save the catalog.
+    pub fn drop_index(
+        &mut self,
+        pager: &mut Pager,
+        name: &str,
+        if_exists: bool,
+    ) -> Result<bool, CatalogError> {
+        let undo = self.contents();
+        let dropped = self.remove_index(name, if_exists)?;
+        if dropped {
+            self.save_or_undo(pager, undo)?;
+        }
+        Ok(dropped)
+    }
+
+    /// Run a `CREATE TABLE›, `CREATE INDEX›, `DROP TABLE› or `DROP INDEX›
+    /// statement. Returns whether the catalog changed. Other statements are
+    /// `CatalogError::NotDdl›.
+    pub fn execute(&mut self, pager: &mut Pager, stmt: &Statement) -> Result<bool, CatalogError> {
+        match stmt {
+            Statement::CreateTable(stmt) => self.create_table(pager, stmt),
+            Statement::CreateIndex(stmt) => self.create_index(pager, stmt),
+            Statement::DropTable { name, if_exists } => self.drop_table(pager, name, *if_exists),
+            Statement::DropIndex { name, if_exists } => self.drop_index(pager, name, *if_exists),
+            _ => Err(CatalogError::NotDdl),
+        }
+    }
+
+    /// Record the first page of a table's B-tree and save the catalog.
+    pub fn set_table_root(
+        &mut self,
+        pager: &mut Pager,
+        name: &str,
+        page: u64,
+    ) -> Result<(), CatalogError> {
+        let undo = self.contents();
+        let table = self
+            .tables
+            .iter_mut()
+            .find(|table| same(&table.name, name))
+            .ok_or_else(|| CatalogError::NoSuchTable(name.to_string()))?;
+        table.root_page = Some(page);
+        self.save_or_undo(pager, undo)
+    }
+
+    /// Record the first page of an index's B-tree and save the catalog.
+    pub fn set_index_root(
+        &mut self,
+        pager: &mut Pager,
+        name: &str,
+        page: u64,
+    ) -> Result<(), CatalogError> {
+        let undo = self.contents();
+        let index = self
+            .indexes
+            .iter_mut()
+            .find(|index| same(&index.name, name))
+            .ok_or_else(|| CatalogError::NoSuchIndex(name.to_string()))?;
+        index.root_page = Some(page);
+        self.save_or_undo(pager, undo)
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -1333,5 +1469,94 @@ mod tests {
             catalog.save(&mut pager),
             Err(CatalogError::Corrupt(_))
         ));
+    }
+
+    #[test]
+    fn creating_and_dropping_saves_each_time() {
+        let dir = TempDir::new();
+        let mut pager = Pager::create(dir.db()).unwrap();
+        let mut catalog = Catalog::open(&mut pager).unwrap();
+        assert!(
+            catalog
+                .create_table_from_sql(&mut pager, "CREATE TABLE t (a INTEGER, b TEXT)")
+                .unwrap()
+        );
+        let stmt = create_index("CREATE INDEX i ON t (b)");
+        assert!(catalog.create_index(&mut pager, &stmt).unwrap());
+        assert_eq!(Catalog::open(&mut pager).unwrap().indexes().len(), 1);
+        assert!(catalog.drop_index(&mut pager, "i", false).unwrap());
+        assert!(Catalog::open(&mut pager).unwrap().indexes().is_empty());
+        assert!(catalog.drop_table(&mut pager, "t", false).unwrap());
+        assert!(Catalog::open(&mut pager).unwrap().tables().is_empty());
+    }
+
+    #[test]
+    fn skipped_and_failed_changes_leave_the_catalog_alone() {
+        let dir = TempDir::new();
+        let mut pager = Pager::create(dir.db()).unwrap();
+        let mut catalog = Catalog::open(&mut pager).unwrap();
+        catalog
+            .create_table_from_sql(&mut pager, "CREATE TABLE t (a INTEGER)")
+            .unwrap();
+        let again = "CREATE TABLE IF NOT EXISTS t (a INTEGER)";
+        assert!(!catalog.create_table_from_sql(&mut pager, again).unwrap());
+        assert!(
+            catalog
+                .create_table_from_sql(&mut pager, "CREATE TABLE t (a INTEGER)")
+                .is_err()
+        );
+        assert!(!catalog.drop_table(&mut pager, "nope", true).unwrap());
+        assert!(catalog.drop_table(&mut pager, "nope", false).is_err());
+        assert!(matches!(
+            catalog.create_table_from_sql(&mut pager, "CREATE TABLE ("),
+            Err(CatalogError::Parse(_))
+        ));
+        assert_eq!(catalog.tables().len(), 1);
+        assert_eq!(Catalog::open(&mut pager).unwrap().tables().len(), 1);
+    }
+
+    #[test]
+    fn execute_runs_ddl_and_refuses_the_rest() {
+        let dir = TempDir::new();
+        let mut pager = Pager::create(dir.db()).unwrap();
+        let mut catalog = Catalog::open(&mut pager).unwrap();
+        for sql in [
+            "CREATE TABLE t (a INTEGER, b TEXT)",
+            "CREATE INDEX i ON t (a)",
+            "DROP INDEX i",
+            "DROP TABLE IF EXISTS t",
+        ] {
+            let stmt = parse_statement(sql).unwrap();
+            assert!(catalog.execute(&mut pager, &stmt).unwrap(), "{sql}");
+        }
+        let select = parse_statement("SELECT 1").unwrap();
+        assert!(matches!(
+            catalog.execute(&mut pager, &select),
+            Err(CatalogError::NotDdl)
+        ));
+        assert!(matches!(
+            catalog.create_table_from_sql(&mut pager, "SELECT 1"),
+            Err(CatalogError::NotDdl)
+        ));
+    }
+
+    #[test]
+    fn root_pages_are_saved() {
+        let dir = TempDir::new();
+        let mut pager = Pager::create(dir.db()).unwrap();
+        let mut catalog = Catalog::open(&mut pager).unwrap();
+        catalog
+            .create_table_from_sql(&mut pager, "CREATE TABLE t (a INTEGER)")
+            .unwrap();
+        catalog
+            .create_index(&mut pager, &create_index("CREATE INDEX i ON t (a)"))
+            .unwrap();
+        catalog.set_table_root(&mut pager, "T", 5).unwrap();
+        catalog.set_index_root(&mut pager, "I", 6).unwrap();
+        let back = Catalog::open(&mut pager).unwrap();
+        assert_eq!(back.table("t").unwrap().root_page, Some(5));
+        assert_eq!(back.index("i").unwrap().root_page, Some(6));
+        assert!(catalog.set_table_root(&mut pager, "nope", 1).is_err());
+        assert!(catalog.set_index_root(&mut pager, "nope", 1).is_err());
     }
 }
