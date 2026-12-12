@@ -3,7 +3,7 @@
 //! Bedrock has four column types: `INTEGER›, `REAL›, `TEXT› and `BLOB›. A
 //! value of any type can also be `NULL› unless its column is `NOT NULL›.
 
-use std::fmt;
+use std::{cmp::Ordering, fmt};
 
 use crate::ast::{DataType, Literal};
 
@@ -280,6 +280,61 @@ pub fn decode_row(buf: &[u8]) -> Result<Vec<Value>, TypeError> {
     Ok(values)
 }
 
+impl Value {
+    fn rank(&self) -> u8 {
+        match self {
+            Value::Null => 0,
+            Value::Integer(_) | Value::Real(_) => 1,
+            Value::Text(_) => 2,
+            Value::Blob(_) => 3,
+        }
+    }
+
+    /// A total order over all values, for sorting and comparing keys.
+    ///
+    /// `NULL› sorts first, then numbers, then text, then blobs. Integers and
+    /// reals compare by numeric value, exactly, even for integers too large
+    /// for an `f64›. `NaN› sorts after every other number and equals itself,
+    /// and `-0.0› equals `0.0›. Text compares by bytes.
+    pub fn compare(&self, other: &Value) -> Ordering {
+        match (self, other) {
+            (Value::Integer(a), Value::Integer(b)) => a.cmp(b),
+            (Value::Real(a), Value::Real(b)) => compare_reals(*a, *b),
+            (Value::Integer(a), Value::Real(b)) => compare_integer_real(*a, *b),
+            (Value::Real(a), Value::Integer(b)) => compare_integer_real(*b, *a).reverse(),
+            (Value::Text(a), Value::Text(b)) => a.cmp(b),
+            (Value::Blob(a), Value::Blob(b)) => a.cmp(b),
+            _ => self.rank().cmp(&other.rank()),
+        }
+    }
+}
+
+fn compare_reals(a: f64, b: f64) -> Ordering {
+    match (a.is_nan(), b.is_nan()) {
+        (true, true) => Ordering::Equal,
+        (true, false) => Ordering::Greater,
+        (false, true) => Ordering::Less,
+        (false, false) => a.partial_cmp(&b).unwrap_or(Ordering::Equal),
+    }
+}
+
+fn compare_integer_real(int: i64, real: f64) -> Ordering {
+    const LIMIT: f64 = 9_223_372_036_854_775_808.0;
+    if real.is_nan() || real >= LIMIT {
+        return Ordering::Less;
+    }
+    if real < -LIMIT {
+        return Ordering::Greater;
+    }
+    let whole = real.trunc();
+    match int.cmp(&(whole as i64)) {
+        Ordering::Equal => 0.0f64
+            .partial_cmp(&(real - whole))
+            .unwrap_or(Ordering::Equal),
+        other => other,
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -513,5 +568,93 @@ mod tests {
         }
         assert_eq!(ColumnType::from_tag(0), None);
         assert_eq!(ColumnType::from_tag(5), None);
+    }
+
+    #[test]
+    fn kinds_sort_null_numbers_text_blob() {
+        let ordered = [
+            Value::Null,
+            Value::Integer(i64::MIN),
+            Value::Real(0.5),
+            Value::Integer(1),
+            Value::Real(f64::INFINITY),
+            Value::Real(f64::NAN),
+            Value::Text(String::new()),
+            Value::Text("a".to_string()),
+            Value::Text("b".to_string()),
+            Value::Blob(Vec::new()),
+            Value::Blob(vec![0]),
+        ];
+        for (i, a) in ordered.iter().enumerate() {
+            for (j, b) in ordered.iter().enumerate() {
+                assert_eq!(a.compare(b), i.cmp(&j), "{a:?} vs {b:?}");
+            }
+        }
+    }
+
+    #[test]
+    fn integers_and_reals_compare_exactly() {
+        assert_eq!(
+            Value::Integer(3).compare(&Value::Real(3.0)),
+            Ordering::Equal
+        );
+        assert_eq!(
+            Value::Real(3.0).compare(&Value::Integer(3)),
+            Ordering::Equal
+        );
+        assert_eq!(Value::Integer(3).compare(&Value::Real(3.5)), Ordering::Less);
+        assert_eq!(
+            Value::Integer(-3).compare(&Value::Real(-3.5)),
+            Ordering::Greater
+        );
+        let big = i64::MAX;
+        assert_eq!(
+            Value::Integer(big).compare(&Value::Real(big as f64)),
+            Ordering::Less
+        );
+        assert_eq!(
+            Value::Integer(big).compare(&Value::Integer(big - 1)),
+            Ordering::Greater
+        );
+        assert_eq!(
+            Value::Integer(i64::MIN).compare(&Value::Real(-9_223_372_036_854_775_808.0)),
+            Ordering::Equal
+        );
+        assert_eq!(
+            Value::Integer(i64::MIN).compare(&Value::Real(f64::NEG_INFINITY)),
+            Ordering::Greater
+        );
+    }
+
+    #[test]
+    fn zero_signs_and_nan_are_stable() {
+        assert_eq!(
+            Value::Real(-0.0).compare(&Value::Real(0.0)),
+            Ordering::Equal
+        );
+        assert_eq!(
+            Value::Real(-0.0).compare(&Value::Integer(0)),
+            Ordering::Equal
+        );
+        assert_eq!(
+            Value::Real(f64::NAN).compare(&Value::Real(f64::NAN)),
+            Ordering::Equal
+        );
+        assert_eq!(
+            Value::Integer(1).compare(&Value::Real(f64::NAN)),
+            Ordering::Less
+        );
+        assert_eq!(
+            Value::Real(f64::NAN).compare(&Value::Integer(i64::MAX)),
+            Ordering::Greater
+        );
+    }
+
+    #[test]
+    fn text_compares_by_bytes() {
+        let upper = Value::Text("Z".to_string());
+        let lower = Value::Text("a".to_string());
+        assert_eq!(upper.compare(&lower), Ordering::Less);
+        assert_eq!(lower.compare(&lower.clone()), Ordering::Equal);
     }
 }
