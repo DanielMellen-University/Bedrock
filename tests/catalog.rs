@@ -5,9 +5,10 @@ use std::{
 };
 
 use bedrock::{
-    ast::{ColumnDef, CreateTable, DataType},
-    catalog::{Catalog, ColumnSchema},
+    ast::{ColumnDef, CreateTable, DataType, Statement},
+    catalog::{Catalog, CatalogError, ColumnSchema},
     pager::Pager,
+    parse_statement,
     types::{ColumnType, Value},
 };
 
@@ -184,4 +185,154 @@ fn bad_tables_are_rejected_and_not_saved() {
     let reopened = Catalog::open(&mut pager).unwrap();
     assert_eq!(reopened.tables().len(), 1);
     assert_eq!(reopened.table("t").unwrap().columns[0].name, "a");
+}
+fn create_index(sql: &str) -> bedrock::ast::CreateIndex {
+    match parse_statement(sql).unwrap() {
+        Statement::CreateIndex(stmt) => stmt,
+        other => panic!("not a CREATE INDEX: {other:?}"),
+    }
+}
+
+#[test]
+fn indexes_survive_a_reopen_and_are_found_by_table() {
+    let dir = TempDir::new();
+    {
+        let mut pager = Pager::create(dir.db()).unwrap();
+        let mut catalog = Catalog::open(&mut pager).unwrap();
+        for sql in [
+            "CREATE TABLE users (id INTEGER PRIMARY KEY, name TEXT, age INTEGER)",
+            "CREATE TABLE posts (id INTEGER PRIMARY KEY, author INTEGER, title TEXT)",
+        ] {
+            catalog.create_table_from_sql(&mut pager, sql).unwrap();
+        }
+        for sql in [
+            "CREATE UNIQUE INDEX users_name ON users (name)",
+            "CREATE INDEX users_age ON users (age, name)",
+            "CREATE INDEX posts_author ON posts (author)",
+        ] {
+            catalog
+                .create_index(&mut pager, &create_index(sql))
+                .unwrap();
+        }
+        catalog.set_index_root(&mut pager, "users_name", 9).unwrap();
+    }
+    let mut pager = Pager::open(dir.db()).unwrap();
+    let catalog = Catalog::open(&mut pager).unwrap();
+    assert_eq!(catalog.indexes().len(), 3);
+    let on_users: Vec<_> = catalog
+        .indexes_for_table("users")
+        .map(|i| i.name.as_str())
+        .collect();
+    assert_eq!(on_users, vec!["users_name", "users_age"]);
+    let name = catalog.index("users_name").unwrap();
+    assert!(name.unique);
+    assert_eq!(name.columns, vec!["name"]);
+    assert_eq!(name.root_page, Some(9));
+    let age = catalog.index("users_age").unwrap();
+    assert!(!age.unique);
+    assert_eq!(age.columns, vec!["age", "name"]);
+    assert_eq!(age.root_page, None);
+    assert_eq!(catalog.indexes_for_table("posts").count(), 1);
+}
+
+#[test]
+fn bad_indexes_are_rejected() {
+    let dir = TempDir::new();
+    let mut pager = Pager::create(dir.db()).unwrap();
+    let mut catalog = Catalog::open(&mut pager).unwrap();
+    catalog
+        .create_table_from_sql(&mut pager, "CREATE TABLE users (id INTEGER, name TEXT)")
+        .unwrap();
+    catalog
+        .create_index(&mut pager, &create_index("CREATE INDEX i ON users (name)"))
+        .unwrap();
+    let cases = [
+        ("CREATE INDEX i ON users (id)", "duplicate name"),
+        ("CREATE INDEX j ON ghosts (id)", "unknown table"),
+        ("CREATE INDEX j ON users (ghost)", "unknown column"),
+    ];
+    for (sql, why) in cases {
+        let result = catalog.create_index(&mut pager, &create_index(sql));
+        assert!(result.is_err(), "{why}");
+    }
+    assert!(matches!(
+        catalog.create_index(&mut pager, &create_index("CREATE INDEX i ON users (id)")),
+        Err(CatalogError::IndexExists(_))
+    ));
+    let again = create_index("CREATE INDEX IF NOT EXISTS i ON users (id)");
+    assert!(!catalog.create_index(&mut pager, &again).unwrap());
+    let reopened = Catalog::open(&mut pager).unwrap();
+    assert_eq!(reopened.indexes().len(), 1);
+    assert_eq!(reopened.index("i").unwrap().columns, vec!["name"]);
+}
+
+#[test]
+fn drops_are_saved_and_a_table_takes_its_indexes_with_it() {
+    let dir = TempDir::new();
+    {
+        let mut pager = Pager::create(dir.db()).unwrap();
+        let mut catalog = Catalog::open(&mut pager).unwrap();
+        for sql in [
+            "CREATE TABLE a (x INTEGER, y INTEGER)",
+            "CREATE TABLE b (x INTEGER)",
+            "CREATE INDEX a_x ON a (x)",
+            "CREATE INDEX a_y ON a (y)",
+            "CREATE INDEX b_x ON b (x)",
+            "DROP INDEX a_y",
+            "DROP TABLE a",
+        ] {
+            let stmt = parse_statement(sql).unwrap();
+            assert!(catalog.execute(&mut pager, &stmt).unwrap(), "{sql}");
+        }
+    }
+    let mut pager = Pager::open(dir.db()).unwrap();
+    let catalog = Catalog::open(&mut pager).unwrap();
+    assert!(catalog.table("a").is_none());
+    assert!(catalog.table("b").is_some());
+    let names: Vec<_> = catalog.indexes().iter().map(|i| i.name.as_str()).collect();
+    assert_eq!(names, vec!["b_x"]);
+}
+
+#[test]
+fn a_catalog_larger_than_one_page_survives_a_reopen() {
+    let dir = TempDir::new();
+    let tables = 120;
+    let page_count;
+    {
+        let mut pager = Pager::create(dir.db()).unwrap();
+        let mut catalog = Catalog::open(&mut pager).unwrap();
+        let mut sql = String::new();
+        for i in 0..tables {
+            sql.clear();
+            sql.push_str(&format!(
+                "CREATE TABLE table_{i} (id INTEGER PRIMARY KEY, label TEXT NOT NULL, \
+                 weight REAL, payload BLOB, note TEXT DEFAULT 'none')"
+            ));
+            catalog.create_table_from_sql(&mut pager, &sql).unwrap();
+            let index = format!("CREATE INDEX table_{i}_label ON table_{i} (label)");
+            catalog
+                .create_index(&mut pager, &create_index(&index))
+                .unwrap();
+        }
+        assert!(catalog.pages().len() > 1, "catalog should span pages");
+        assert_eq!(pager.page_count(), catalog.pages().len() as u64);
+        page_count = pager.page_count();
+    }
+    let mut pager = Pager::open(dir.db()).unwrap();
+    assert_eq!(pager.page_count(), page_count);
+    let catalog = Catalog::open(&mut pager).unwrap();
+    assert_eq!(catalog.pages().len() as u64, page_count);
+    assert_eq!(catalog.tables().len(), tables);
+    assert_eq!(catalog.indexes().len(), tables);
+    for i in 0..tables {
+        let table = catalog.table(&format!("table_{i}")).unwrap();
+        assert_eq!(table.columns.len(), 5);
+        assert_eq!(
+            table.columns[4].default,
+            Some(Value::Text("none".to_string()))
+        );
+        let indexes: Vec<_> = catalog.indexes_for_table(&table.name).collect();
+        assert_eq!(indexes.len(), 1);
+        assert_eq!(indexes[0].name, format!("table_{i}_label"));
+    }
 }
