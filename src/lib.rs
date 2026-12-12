@@ -6,6 +6,7 @@
 pub mod ast;
 pub mod buffer_pool;
 pub mod catalog;
+pub mod eval;
 pub mod lexer;
 pub mod pager;
 pub mod parser;
