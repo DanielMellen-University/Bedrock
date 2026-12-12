@@ -245,3 +245,42 @@ fn an_ungrouped_column_is_reported_and_the_session_goes_on() {
     assert!(stderr(&output).contains("column id must appear in the GROUP BY clause"));
     assert!(stdout(&output).ends_with("SUM(v)\n------\n5\n(1 row)\n"));
 }
+
+#[test]
+fn shell_extras_work_in_a_scripted_session() {
+    let temp = TempDir::new();
+    let csv = temp.0.join("items.csv");
+    fs::write(&csv, "id,name,price\n1,lamp,24.5\n2,desk,180\n").unwrap();
+    let script = format!(
+        "CREATE TABLE items (id INTEGER PRIMARY KEY, name TEXT NOT NULL, price REAL);\n\
+         .tables\n\
+         .schema items\n\
+         .import {} items\n\
+         .timer on\n\
+         SELECT name FROM items ORDER BY id;\n\
+         .timer off\n\
+         .quit\n",
+        csv.display()
+    );
+    let output = bedrock(&[&temp.db()], &script);
+    assert!(output.status.success(), "stderr: {}", stderr(&output));
+    assert_eq!(stderr(&output), "");
+    let out = stdout(&output);
+    assert!(
+        out.starts_with(
+            "Created table items\n\
+             items\n\
+             CREATE TABLE items (id INTEGER PRIMARY KEY, name TEXT NOT NULL, price REAL);\n\
+             Imported 2 rows\n\
+             Timer on\n\
+             name\n\
+             ----\n\
+             lamp\n\
+             desk\n\
+             (2 rows)\n\
+             Time: "
+        ),
+        "{out}"
+    );
+    assert!(out.ends_with(" ms\nTimer off\n"), "{out}");
+}
