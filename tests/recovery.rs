@@ -607,3 +607,36 @@ fn killing_the_writer_at_any_point_never_loses_or_leaks_data() {
     }
     assert!(commits_seen > 0, "no run got far enough to commit anything");
 }
+
+#[test]
+fn recovery_of_an_empty_log_changes_nothing() {
+    let temp = TempDir::new();
+    temp.create();
+    let db_before = fs::read(temp.db()).unwrap();
+    let report = temp.recover();
+    assert_eq!(report.records_scanned, 0);
+    assert_eq!(report.next_tx_id, 1);
+    assert_eq!(fs::read(temp.db()).unwrap(), db_before);
+}
+
+#[test]
+fn new_work_after_recovery_survives_the_next_crash() {
+    let temp = TempDir::new();
+    temp.create();
+    run_mixed_workload(&temp);
+    let report = temp.recover();
+
+    let mut wp = temp.open();
+    let tx_id = report.next_tx_id;
+    wp.begin(tx_id).unwrap();
+    change(&mut wp, tx_id, 3, &blank(), &page(9), false);
+    change(&mut wp, tx_id, 4, &page(6), &page(10), true);
+    wp.commit(tx_id).unwrap();
+    drop(wp);
+
+    temp.recover();
+    assert_eq!(temp.page(3), page(9));
+    assert_eq!(temp.page(4), page(10));
+    assert_eq!(temp.page(0), page(1));
+    assert_eq!(temp.page(1), page(2));
+}
