@@ -150,6 +150,30 @@ fn star_column(column: &crate::eval::ScopeColumn) -> (String, Expr) {
 }
 
 impl Projection {
+    /// Compute the output rows for `rows`, ordered by `keys`. Rows that tie
+    /// on every key keep their source order.
+    pub fn apply_sorted(
+        &self,
+        keys: &[SortKey],
+        scope: &Scope,
+        rows: &[Row],
+    ) -> Result<Vec<Row>, EngineError> {
+        let mut keyed = Vec::with_capacity(rows.len());
+        for row in rows {
+            let output = self.apply(scope, row)?;
+            let values = keys
+                .iter()
+                .map(|key| match &key.source {
+                    KeySource::Output(index) => Ok(output[*index].clone()),
+                    KeySource::Expr(expr) => Ok(eval(expr, scope, row)?),
+                })
+                .collect::<Result<Vec<_>, EngineError>>()?;
+            keyed.push((values, output));
+        }
+        keyed.sort_by(|a, b| compare_keys(keys, &a.0, &b.0));
+        Ok(keyed.into_iter().map(|(_, output)| output).collect())
+    }
+
     /// Turn the `ORDER BY` terms of a query into sort keys.
     ///
     /// A bare name that matches an output column name or alias sorts by that
@@ -510,5 +534,55 @@ mod tests {
             keys("SELECT id FROM t ORDER BY nope + 1"),
             Err(EngineError::Eval(EvalError::NoSuchColumn(_)))
         ));
+    }
+    fn sorted(sql: &str, rows: &[Row]) -> Vec<Row> {
+        let select = select(sql);
+        let scope = Scope::for_table("t", ["id", "name", "score"]);
+        let projection = Projection::new(&select.items, &scope).unwrap();
+        let keys = projection.sort_keys(&select.order_by, &scope).unwrap();
+        projection.apply_sorted(&keys, &scope, rows).unwrap()
+    }
+
+    fn people() -> Vec<Row> {
+        vec![
+            vec![int(1), text("Ada"), int(30)],
+            vec![int(2), text("Grace"), Value::Null],
+            vec![int(3), text("Linus"), int(30)],
+            vec![int(4), text("Barbara"), int(10)],
+        ]
+    }
+
+    fn ids(rows: &[Row]) -> Vec<i64> {
+        firsts(rows)
+    }
+
+    #[test]
+    fn rows_sort_by_one_key_in_either_direction() {
+        let up = sorted("SELECT id, score FROM t ORDER BY score", &people());
+        assert_eq!(ids(&up), [2, 4, 1, 3]);
+        let down = sorted("SELECT id, score FROM t ORDER BY score DESC", &people());
+        assert_eq!(ids(&down), [1, 3, 4, 2]);
+    }
+
+    #[test]
+    fn ties_keep_source_order_and_later_keys_break_them() {
+        let by_score = sorted("SELECT id FROM t ORDER BY score", &people());
+        assert_eq!(ids(&by_score), [2, 4, 1, 3]);
+        let then_name = sorted("SELECT id FROM t ORDER BY score DESC, name DESC", &people());
+        assert_eq!(ids(&then_name), [3, 1, 4, 2]);
+    }
+
+    #[test]
+    fn rows_sort_by_expressions_and_unselected_columns() {
+        let by_name = sorted("SELECT id FROM t ORDER BY name", &people());
+        assert_eq!(ids(&by_name), [1, 4, 2, 3]);
+        let by_math = sorted("SELECT id FROM t ORDER BY 100 - id * 10", &people());
+        assert_eq!(ids(&by_math), [4, 3, 2, 1]);
+    }
+
+    #[test]
+    fn no_order_by_keeps_source_order() {
+        let rows = sorted("SELECT id FROM t", &people());
+        assert_eq!(ids(&rows), [1, 2, 3, 4]);
     }
 }
