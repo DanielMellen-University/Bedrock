@@ -26,12 +26,13 @@
 //! and the two page images for page writes.
 
 use std::{
+    collections::BTreeSet,
     fs::{File, OpenOptions},
     io::{self, Read, Seek, SeekFrom, Write},
     path::Path,
 };
 
-use crate::pager::PAGE_SIZE;
+use crate::pager::{PAGE_SIZE, Pager};
 
 const CRC_TABLE: [u32; 256] = crc_table();
 
@@ -495,6 +496,112 @@ fn read_body<L: LogIo>(log: &mut L, size: u64) -> io::Result<Vec<u8>> {
     Ok(body)
 }
 
+fn invalid_input(message: &'static str) -> io::Error {
+    io::Error::new(io::ErrorKind::InvalidInput, message)
+}
+
+/// Where data pages finally live. [`Pager`] is the real implementation.
+pub trait PageStore {
+    /// Number of data pages.
+    fn page_count(&self) -> u64;
+    fn read_page(&mut self, number: u64, page: &mut Page) -> io::Result<()>;
+    fn write_page(&mut self, number: u64, page: &Page) -> io::Result<()>;
+    fn sync(&mut self) -> io::Result<()>;
+}
+
+impl PageStore for Pager {
+    fn page_count(&self) -> u64 {
+        Pager::page_count(self)
+    }
+
+    fn read_page(&mut self, number: u64, page: &mut Page) -> io::Result<()> {
+        Pager::read_page(self, number, page)
+    }
+
+    fn write_page(&mut self, number: u64, page: &Page) -> io::Result<()> {
+        Pager::write_page(self, number, page)
+    }
+
+    fn sync(&mut self) -> io::Result<()> {
+        Pager::sync(self)
+    }
+}
+
+/// A page store whose writes are guarded by a write-ahead log.
+///
+/// Transactions are announced with [`WalPager::begin`] and finished with
+/// [`WalPager::commit`] or [`WalPager::abort`]. Finishing a transaction syncs the
+/// log, so a returned commit is durable.
+pub struct WalPager<S: PageStore = Pager, L: LogIo = File> {
+    store: S,
+    wal: Wal<L>,
+    active: BTreeSet<u64>,
+}
+
+impl<S: PageStore, L: LogIo> WalPager<S, L> {
+    pub fn new(store: S, wal: Wal<L>) -> Self {
+        Self {
+            store,
+            wal,
+            active: BTreeSet::new(),
+        }
+    }
+
+    /// Log the start of a transaction. Transaction ids must be unique.
+    pub fn begin(&mut self, tx_id: u64) -> io::Result<Lsn> {
+        if self.active.contains(&tx_id) {
+            return Err(invalid_input("transaction is already active"));
+        }
+        let lsn = self.wal.append(&Record::Begin { tx_id })?;
+        self.active.insert(tx_id);
+        Ok(lsn)
+    }
+
+    /// Log a commit and sync the log before returning.
+    pub fn commit(&mut self, tx_id: u64) -> io::Result<Lsn> {
+        self.finish(Record::Commit { tx_id })
+    }
+
+    /// Log an abort and sync the log before returning.
+    ///
+    /// Undoing the transaction's page writes is left to recovery.
+    pub fn abort(&mut self, tx_id: u64) -> io::Result<Lsn> {
+        self.finish(Record::Abort { tx_id })
+    }
+
+    fn finish(&mut self, record: Record) -> io::Result<Lsn> {
+        if !self.active.contains(&record.tx_id()) {
+            return Err(invalid_input("transaction is not active"));
+        }
+        let lsn = self.wal.append(&record)?;
+        self.active.remove(&record.tx_id());
+        self.wal.sync()?;
+        Ok(lsn)
+    }
+
+    /// Sync the log without finishing a transaction.
+    pub fn sync_log(&mut self) -> io::Result<()> {
+        self.wal.sync()
+    }
+
+    /// Highest LSN that is durable in the log.
+    pub fn flushed_lsn(&self) -> Lsn {
+        self.wal.flushed_lsn()
+    }
+
+    pub fn wal(&mut self) -> &mut Wal<L> {
+        &mut self.wal
+    }
+
+    pub fn store(&mut self) -> &mut S {
+        &mut self.store
+    }
+
+    pub fn into_parts(self) -> (S, Wal<L>) {
+        (self.store, self.wal)
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -899,5 +1006,55 @@ mod tests {
             wal.read_all().unwrap_err().kind(),
             io::ErrorKind::InvalidData
         );
+    }
+
+    #[test]
+    fn transactions_log_begin_commit_and_abort_with_a_synced_log() {
+        let temp = TempDir::new();
+        let pager = Pager::create(temp.0.join("test.db")).unwrap();
+        let mut db = WalPager::new(pager, Wal::create(temp.log()).unwrap());
+        assert_eq!(db.begin(1).unwrap(), 1);
+        assert_eq!(db.begin(2).unwrap(), 2);
+        assert_eq!(db.flushed_lsn(), 0);
+        assert_eq!(db.commit(1).unwrap(), 3);
+        assert_eq!(db.flushed_lsn(), 3);
+        assert_eq!(db.abort(2).unwrap(), 4);
+        assert_eq!(db.flushed_lsn(), 4);
+        let kinds: Vec<Record> = db
+            .wal()
+            .read_all()
+            .unwrap()
+            .into_iter()
+            .map(|r| r.record)
+            .collect();
+        assert_eq!(
+            kinds,
+            [
+                Record::Begin { tx_id: 1 },
+                Record::Begin { tx_id: 2 },
+                Record::Commit { tx_id: 1 },
+                Record::Abort { tx_id: 2 },
+            ]
+        );
+    }
+
+    #[test]
+    fn transaction_ids_are_checked_without_logging_mistakes() {
+        let temp = TempDir::new();
+        let pager = Pager::create(temp.0.join("test.db")).unwrap();
+        let mut db = WalPager::new(pager, Wal::create(temp.log()).unwrap());
+        db.begin(1).unwrap();
+        assert_eq!(db.begin(1).unwrap_err().kind(), io::ErrorKind::InvalidInput);
+        assert_eq!(
+            db.commit(9).unwrap_err().kind(),
+            io::ErrorKind::InvalidInput
+        );
+        assert_eq!(db.abort(9).unwrap_err().kind(), io::ErrorKind::InvalidInput);
+        db.commit(1).unwrap();
+        assert_eq!(
+            db.commit(1).unwrap_err().kind(),
+            io::ErrorKind::InvalidInput
+        );
+        assert_eq!(db.wal().read_all().unwrap().len(), 2);
     }
 }
