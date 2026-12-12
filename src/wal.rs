@@ -500,7 +500,7 @@ mod tests {
     use super::*;
     use std::{
         fs,
-        path::PathBuf,
+        path::{Path, PathBuf},
         sync::atomic::{AtomicUsize, Ordering},
     };
 
@@ -783,6 +783,120 @@ mod tests {
         fs::write(&path, &valid[..HEADER_LEN - 1]).unwrap();
         assert_eq!(
             Wal::open(&path).err().unwrap().kind(),
+            io::ErrorKind::InvalidData
+        );
+    }
+
+    fn two_batches(path: &Path) -> (Vec<LogRecord>, Vec<u8>, usize) {
+        let mut wal = Wal::create(path).unwrap();
+        let first = commit_batch(&mut wal, 1, 10);
+        wal.sync().unwrap();
+        let before_last = fs::read(path).unwrap().len();
+        let last = LogRecord {
+            lsn: wal.append(&Record::Abort { tx_id: 2 }).unwrap(),
+            record: Record::Abort { tx_id: 2 },
+        };
+        wal.sync().unwrap();
+        let mut all = first;
+        all.push(last);
+        (all, fs::read(path).unwrap(), before_last)
+    }
+
+    #[test]
+    fn every_truncated_tail_is_dropped_and_the_log_keeps_working() {
+        let temp = TempDir::new();
+        let path = temp.log();
+        let (all, bytes, before_last) = two_batches(&path);
+        for cut in before_last..bytes.len() {
+            fs::write(&path, &bytes[..cut]).unwrap();
+            let mut wal = Wal::open(&path).unwrap();
+            assert_eq!(wal.discarded_tail_len(), (cut - before_last) as u64);
+            assert_eq!(wal.read_all().unwrap(), all[..3]);
+            assert_eq!(fs::read(&path).unwrap().len(), before_last);
+            assert_eq!(wal.append(&Record::Abort { tx_id: 2 }).unwrap(), 4);
+            wal.sync().unwrap();
+            drop(wal);
+            assert_eq!(Wal::open(&path).unwrap().read_all().unwrap(), all);
+        }
+    }
+
+    #[test]
+    fn a_damaged_final_record_counts_as_a_torn_write() {
+        let temp = TempDir::new();
+        let path = temp.log();
+        let (all, bytes, before_last) = two_batches(&path);
+        for offset in [
+            before_last,
+            before_last + 5,
+            before_last + 12,
+            bytes.len() - 1,
+        ] {
+            let mut damaged = bytes.clone();
+            damaged[offset] ^= 0x01;
+            fs::write(&path, &damaged).unwrap();
+            let mut wal = Wal::open(&path).unwrap();
+            assert_eq!(wal.read_all().unwrap(), all[..3], "byte {offset}");
+            assert_eq!(wal.discarded_tail_len(), (bytes.len() - before_last) as u64);
+        }
+    }
+
+    #[test]
+    fn zero_filled_tail_is_dropped() {
+        let temp = TempDir::new();
+        let path = temp.log();
+        let (all, mut bytes, _) = two_batches(&path);
+        bytes.extend_from_slice(&[0; 100]);
+        fs::write(&path, &bytes).unwrap();
+        let mut wal = Wal::open(&path).unwrap();
+        assert_eq!(wal.read_all().unwrap(), all);
+        assert_eq!(wal.discarded_tail_len(), 100);
+    }
+
+    #[test]
+    fn damage_before_the_tail_is_reported_not_skipped() {
+        let temp = TempDir::new();
+        let path = temp.log();
+        let (_, bytes, _) = two_batches(&path);
+        for offset in [HEADER_LEN, HEADER_LEN + 4, HEADER_LEN + 8, HEADER_LEN + 20] {
+            let mut damaged = bytes.clone();
+            damaged[offset] ^= 0x40;
+            fs::write(&path, &damaged).unwrap();
+            assert_eq!(
+                Wal::open(&path).err().unwrap().kind(),
+                io::ErrorKind::InvalidData,
+                "byte {offset}"
+            );
+            assert_eq!(fs::read(&path).unwrap(), damaged);
+        }
+    }
+
+    #[test]
+    fn skipped_lsns_are_corruption() {
+        let temp = TempDir::new();
+        let path = temp.log();
+        let mut bytes = Header::current().encode().to_vec();
+        bytes.extend(encode_frame(1, &Record::Begin { tx_id: 1 }));
+        bytes.extend(encode_frame(3, &Record::Commit { tx_id: 1 }));
+        bytes.extend(encode_frame(4, &Record::Begin { tx_id: 2 }));
+        fs::write(&path, &bytes).unwrap();
+        assert_eq!(
+            Wal::open(&path).err().unwrap().kind(),
+            io::ErrorKind::InvalidData
+        );
+    }
+
+    #[test]
+    fn read_all_notices_damage_done_after_open() {
+        let temp = TempDir::new();
+        let path = temp.log();
+        let mut wal = Wal::create(&path).unwrap();
+        commit_batch(&mut wal, 1, 10);
+        wal.sync().unwrap();
+        let mut bytes = fs::read(&path).unwrap();
+        bytes[HEADER_LEN + 30] ^= 0xff;
+        fs::write(&path, &bytes).unwrap();
+        assert_eq!(
+            wal.read_all().unwrap_err().kind(),
             io::ErrorKind::InvalidData
         );
     }
