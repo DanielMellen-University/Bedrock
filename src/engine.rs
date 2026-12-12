@@ -8,13 +8,13 @@
 use std::{fmt, io, path::Path};
 
 use crate::{
-    ast::Statement,
-    catalog::{Catalog, CatalogError},
-    eval::EvalError,
+    ast::{Insert, Statement},
+    catalog::{Catalog, CatalogError, TableSchema},
+    eval::{EvalError, Scope, eval},
     pager::Pager,
     parser::{ParseError, parse_sql},
-    table::{Row, TableError},
-    types::TypeError,
+    table::{self, Row, TableError},
+    types::{TypeError, Value},
 };
 
 /// Why a statement failed.
@@ -192,7 +192,7 @@ impl Database {
                     dropped,
                 })
             }
-            Statement::Insert(_) => Err(EngineError::Unsupported("INSERT".into())),
+            Statement::Insert(insert) => self.insert(insert),
             Statement::Select(_) => Err(EngineError::Unsupported("SELECT".into())),
             Statement::Update(_) => Err(EngineError::Unsupported("UPDATE".into())),
             Statement::Delete(_) => Err(EngineError::Unsupported("DELETE".into())),
@@ -200,6 +200,109 @@ impl Database {
             Statement::DropIndex { .. } => Err(EngineError::Unsupported("DROP INDEX".into())),
         }
     }
+}
+
+impl Database {
+    fn schema(&self, name: &str) -> Result<TableSchema, EngineError> {
+        self.catalog
+            .table(name)
+            .cloned()
+            .ok_or_else(|| CatalogError::NoSuchTable(name.to_string()).into())
+    }
+
+    /// The table's root page, allocating it on first use.
+    fn root(&mut self, schema: &TableSchema) -> Result<u64, EngineError> {
+        if let Some(root) = schema.root_page {
+            return Ok(root);
+        }
+        let root = table::create(&mut self.pager)?;
+        self.catalog
+            .set_table_root(&mut self.pager, &schema.name, root)?;
+        Ok(root)
+    }
+
+    fn insert(&mut self, stmt: &Insert) -> Result<ExecResult, EngineError> {
+        let schema = self.schema(&stmt.table)?;
+        let targets = if stmt.columns.is_empty() {
+            (0..schema.columns.len()).collect()
+        } else {
+            column_positions(&schema, &stmt.columns)?
+        };
+        if stmt.select.is_some() {
+            return Err(EngineError::Unsupported("INSERT with SELECT".into()));
+        }
+        let given = stmt
+            .rows
+            .iter()
+            .map(|row| {
+                row.iter()
+                    .map(|expr| eval(expr, &Scope::empty(), &[]))
+                    .collect::<Result<Row, _>>()
+            })
+            .collect::<Result<Vec<_>, _>>()?;
+        let mut rows = Vec::with_capacity(given.len());
+        for values in given {
+            if values.len() != targets.len() {
+                return Err(EngineError::Invalid(format!(
+                    "{} values given for {} columns",
+                    values.len(),
+                    targets.len()
+                )));
+            }
+            let mut row: Row = schema
+                .columns
+                .iter()
+                .map(|column| column.default.clone().unwrap_or(Value::Null))
+                .collect();
+            for (&index, value) in targets.iter().zip(values) {
+                row[index] = value;
+            }
+            rows.push(coerce(&schema, row)?);
+        }
+        let root = self.root(&schema)?;
+        table::insert(&mut self.pager, root, &rows)?;
+        Ok(ExecResult::Inserted(rows.len()))
+    }
+}
+
+/// The row positions of the named columns. Unknown and repeated names are
+/// errors.
+fn column_positions<S: AsRef<str>>(
+    schema: &TableSchema,
+    names: &[S],
+) -> Result<Vec<usize>, EngineError> {
+    let mut positions = Vec::with_capacity(names.len());
+    for name in names {
+        let name = name.as_ref();
+        let index = schema
+            .column_index(name)
+            .ok_or_else(|| CatalogError::NoSuchColumn {
+                table: schema.name.clone(),
+                column: name.to_string(),
+            })?;
+        if positions.contains(&index) {
+            return Err(EngineError::Invalid(format!(
+                "column {name} is given twice"
+            )));
+        }
+        positions.push(index);
+    }
+    Ok(positions)
+}
+
+/// Check each value against its column and return the row to store.
+fn coerce(schema: &TableSchema, row: Row) -> Result<Row, EngineError> {
+    row.into_iter()
+        .zip(&schema.columns)
+        .map(|(value, column)| {
+            value
+                .into_column(column.column_type, !column.accepts_null())
+                .map_err(|error| EngineError::Type {
+                    column: format!("{}.{}", schema.name, column.name),
+                    error,
+                })
+        })
+        .collect()
 }
 
 #[cfg(test)]
@@ -287,5 +390,52 @@ mod tests {
         let db = Database::open_or_create(temp.db()).unwrap();
         assert_eq!(db.catalog().tables().len(), 1);
         assert!(Database::create(temp.db()).is_err());
+    }
+
+    #[test]
+    fn insert_checks_values_and_stores_rows() {
+        let temp = TempDir::new();
+        let mut db = Database::create(temp.db()).unwrap();
+        run(
+            &mut db,
+            "CREATE TABLE t (id INTEGER NOT NULL, score REAL, tag TEXT DEFAULT 'x')",
+        );
+        assert_eq!(
+            run(&mut db, "INSERT INTO t VALUES (1, 2, 'a'), (2, 1.5, NULL)"),
+            ExecResult::Inserted(2)
+        );
+        assert_eq!(
+            run(&mut db, "INSERT INTO t (score, id) VALUES (-1, 3)"),
+            ExecResult::Inserted(1)
+        );
+        assert!(matches!(
+            db.execute_sql("INSERT INTO t VALUES (1, 2)"),
+            Err(EngineError::Invalid(_))
+        ));
+        assert!(matches!(
+            db.execute_sql("INSERT INTO t (id) VALUES (NULL)"),
+            Err(EngineError::Type { .. })
+        ));
+        assert!(matches!(
+            db.execute_sql("INSERT INTO t (id) VALUES ('one')"),
+            Err(EngineError::Type { .. })
+        ));
+        assert!(matches!(
+            db.execute_sql("INSERT INTO t (id, id) VALUES (1, 2)"),
+            Err(EngineError::Invalid(_))
+        ));
+        let root = db.catalog().table("t").unwrap().root_page.unwrap();
+        assert_eq!(
+            table::scan(&mut db.pager, root).unwrap(),
+            vec![
+                vec![Value::Integer(1), Value::Real(2.0), Value::Text("a".into())],
+                vec![Value::Integer(2), Value::Real(1.5), Value::Null],
+                vec![
+                    Value::Integer(3),
+                    Value::Real(-1.0),
+                    Value::Text("x".into())
+                ],
+            ]
+        );
     }
 }
