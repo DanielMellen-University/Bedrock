@@ -40,6 +40,38 @@ Call `flush()` to write dirty pages and sync the file before closing; dropping
 the pool does not flush. The pool does not write to the log yet, and there is no concurrency yet.
 Use only one pager or pool per file.
 
+## B-tree
+
+`bedrock::btree::BTree` is a B+tree of byte keys and byte values stored in
+buffer pool pages. `BTree::create` appends an empty root leaf and
+`BTree::open` takes a root page number back. The root page never moves: when
+the root splits, its contents go to a new page and the root becomes an
+internal node above the two halves, so a root number recorded in the catalog
+stays valid.
+
+```rust
+let mut pool = BufferPool::new(Pager::create("fruit.db")?, NonZeroUsize::new(64).unwrap());
+let tree = BTree::create(&mut pool)?;
+tree.insert(&mut pool, b"apple", b"red")?;
+assert_eq!(tree.get(&mut pool, b"apple")?, Some(b"red".to_vec()));
+let a_words = tree.range(&mut pool, Bound::Included(b"a".as_slice()), Bound::Excluded(b"b".as_slice()))?;
+pool.flush()?;
+```
+
+Leaves hold entries sorted by key and link to the next leaf, so `range` and
+`entries` return keys in order by walking the leaves left to right. Internal
+nodes hold separator keys and child page numbers. Inserting a key that is
+already there replaces its value and returns the old one. A key can be up to
+`MAX_KEY_LEN` (1008) bytes and a key plus its value up to `MAX_ENTRY_LEN`
+(1014), so four of the largest entries fill a leaf and any full node splits
+into two halves that fit. Every page carries a CRC-32, and a damaged page
+returns `BTreeError::Corrupt`. `check` walks the whole tree and checks key
+order, leaf depth and leaf links; the tests compare thousands of inserts in
+random, sequential and reverse order against a `BTreeMap`.
+
+Not done yet: deletes, and tables and indexes still keep their rows in page
+chains instead of the tree. Tree writes do not go through the log.
+
 ## Write-ahead log
 
 Before a changed page goes to the database file, a record of the change is
