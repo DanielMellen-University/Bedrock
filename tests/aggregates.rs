@@ -178,3 +178,122 @@ fn a_column_of_only_nulls_counts_rows_but_not_values() {
         [vec![int(3), int(0), NULL, NULL, NULL, NULL]]
     );
 }
+
+#[test]
+fn group_by_one_column_matches_hand_computed_answers() {
+    let (_temp, mut db) = sales();
+    assert_eq!(
+        rows(
+            &mut db,
+            "SELECT region, COUNT(*), COUNT(qty), SUM(qty), AVG(qty), MIN(qty), MAX(qty) FROM sales GROUP BY region"
+        ),
+        [
+            vec![NULL, int(1), int(1), int(4), real(4.0), int(4), int(4)],
+            vec![text("east"), int(1), int(0), NULL, NULL, NULL, NULL],
+            vec![
+                text("north"),
+                int(3),
+                int(2),
+                int(15),
+                real(7.5),
+                int(5),
+                int(10)
+            ],
+            vec![
+                text("south"),
+                int(2),
+                int(2),
+                int(10),
+                real(5.0),
+                int(3),
+                int(7)
+            ],
+        ]
+    );
+    assert_eq!(
+        rows(
+            &mut db,
+            "SELECT product, COUNT(*), SUM(qty), AVG(price) FROM sales GROUP BY product"
+        ),
+        [
+            vec![text("apple"), int(3), int(17), real(1.5)],
+            vec![text("fig"), int(1), NULL, NULL],
+            vec![text("pear"), int(3), int(12), real(2.1666666666666665)],
+        ]
+    );
+}
+
+#[test]
+fn group_by_several_columns_matches_hand_computed_answers() {
+    let (_temp, mut db) = sales();
+    assert_eq!(
+        rows(
+            &mut db,
+            "SELECT region, product, COUNT(*), SUM(qty) FROM sales GROUP BY region, product"
+        ),
+        [
+            vec![NULL, text("pear"), int(1), int(4)],
+            vec![text("east"), text("fig"), int(1), NULL],
+            vec![text("north"), text("apple"), int(2), int(10)],
+            vec![text("north"), text("pear"), int(1), int(5)],
+            vec![text("south"), text("apple"), int(1), int(7)],
+            vec![text("south"), text("pear"), int(1), int(3)],
+        ]
+    );
+}
+
+#[test]
+fn null_keys_form_one_group_and_all_null_keys_one_group_total() {
+    let (_temp, mut db) = sales();
+    assert_eq!(
+        rows(
+            &mut db,
+            "SELECT k, COUNT(*), COUNT(v) FROM blanks GROUP BY k"
+        ),
+        [vec![NULL, int(3), int(0)]]
+    );
+    assert_eq!(
+        rows(
+            &mut db,
+            "SELECT COUNT(*) FROM sales WHERE region IS NULL GROUP BY region"
+        ),
+        [vec![int(1)]]
+    );
+}
+
+#[test]
+fn group_by_with_no_input_rows_gives_no_rows() {
+    let (_temp, mut db) = sales();
+    assert!(rows(&mut db, "SELECT v, COUNT(*) FROM empty GROUP BY v").is_empty());
+    assert!(
+        rows(
+            &mut db,
+            "SELECT region, SUM(qty) FROM sales WHERE id > 100 GROUP BY region"
+        )
+        .is_empty()
+    );
+    let result = db
+        .query("SELECT v, COUNT(*) FROM empty GROUP BY v")
+        .unwrap();
+    assert_eq!(result.columns, ["v", "COUNT(*)"]);
+}
+
+#[test]
+fn where_group_by_having_order_by_and_limit_work_together() {
+    let (_temp, mut db) = sales();
+    assert_eq!(
+        rows(
+            &mut db,
+            "SELECT region, SUM(qty) AS total FROM sales WHERE region IS NOT NULL \
+             GROUP BY region HAVING SUM(qty) >= 10 ORDER BY total DESC"
+        ),
+        [vec![text("north"), int(15)], vec![text("south"), int(10)],]
+    );
+    assert_eq!(
+        rows(
+            &mut db,
+            "SELECT region, COUNT(*) AS n FROM sales GROUP BY region ORDER BY n DESC, region LIMIT 2"
+        ),
+        [vec![text("north"), int(3)], vec![text("south"), int(2)]]
+    );
+}
