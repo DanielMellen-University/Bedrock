@@ -5,7 +5,7 @@
 //! and syncs before it returns. The write-ahead log is not wired in yet, so a
 //! crash in the middle of a statement can leave it half applied.
 
-use std::{fmt, io, path::Path};
+use std::{collections::HashSet, fmt, io, path::Path};
 
 use crate::{
     ast::{Insert, Statement},
@@ -14,7 +14,7 @@ use crate::{
     pager::Pager,
     parser::{ParseError, parse_sql},
     table::{self, Row, TableError},
-    types::{TypeError, Value},
+    types::{TypeError, Value, encode_row},
 };
 
 /// Why a statement failed.
@@ -210,6 +210,14 @@ impl Database {
             .ok_or_else(|| CatalogError::NoSuchTable(name.to_string()).into())
     }
 
+    /// Every stored row of the table.
+    fn rows(&mut self, schema: &TableSchema) -> Result<Vec<Row>, EngineError> {
+        match schema.root_page {
+            Some(root) => Ok(table::scan(&mut self.pager, root)?),
+            None => Ok(Vec::new()),
+        }
+    }
+
     /// The table's root page, allocating it on first use.
     fn root(&mut self, schema: &TableSchema) -> Result<u64, EngineError> {
         if let Some(root) = schema.root_page {
@@ -259,6 +267,10 @@ impl Database {
             }
             rows.push(coerce(&schema, row)?);
         }
+        if !unique_keys(&schema).is_empty() {
+            let existing = self.rows(&schema)?;
+            check_unique(&schema, existing.iter().chain(&rows))?;
+        }
         let root = self.root(&schema)?;
         table::insert(&mut self.pager, root, &rows)?;
         Ok(ExecResult::Inserted(rows.len()))
@@ -303,6 +315,69 @@ fn coerce(schema: &TableSchema, row: Row) -> Result<Row, EngineError> {
                 })
         })
         .collect()
+}
+
+/// The column sets whose values must be unique: the primary key, each
+/// `UNIQUE` column and each table-level `UNIQUE` list.
+fn unique_keys(schema: &TableSchema) -> Vec<Vec<usize>> {
+    let named = std::iter::once(&schema.primary_key)
+        .filter(|key| !key.is_empty())
+        .chain(&schema.unique_keys)
+        .map(|names| {
+            names
+                .iter()
+                .filter_map(|name| schema.column_index(name))
+                .collect::<Vec<_>>()
+        });
+    let single = schema
+        .columns
+        .iter()
+        .enumerate()
+        .filter(|(_, column)| column.unique)
+        .map(|(index, _)| vec![index]);
+    let mut keys: Vec<Vec<usize>> = Vec::new();
+    for key in named.chain(single) {
+        if !keys.contains(&key) {
+            keys.push(key);
+        }
+    }
+    keys
+}
+
+/// Fail if two rows share a value for any unique key. Keys holding a `NULL`
+/// never clash, as in standard SQL.
+fn check_unique<'a>(
+    schema: &TableSchema,
+    rows: impl Iterator<Item = &'a Row> + Clone,
+) -> Result<(), EngineError> {
+    for key in unique_keys(schema) {
+        let mut seen = HashSet::new();
+        for row in rows.clone() {
+            let values: Row = key
+                .iter()
+                .map(|&index| match row[index] {
+                    Value::Real(0.0) => Value::Real(0.0),
+                    ref value => value.clone(),
+                })
+                .collect();
+            if values.iter().any(Value::is_null) {
+                continue;
+            }
+            let bytes = encode_row(&values).map_err(TableError::from)?;
+            if !seen.insert(bytes) {
+                let names: Vec<&str> = key
+                    .iter()
+                    .map(|&index| schema.columns[index].name.as_str())
+                    .collect();
+                return Err(EngineError::Constraint(format!(
+                    "duplicate value for {}({})",
+                    schema.name,
+                    names.join(", ")
+                )));
+            }
+        }
+    }
+    Ok(())
 }
 
 #[cfg(test)]
@@ -437,5 +512,55 @@ mod tests {
                 ],
             ]
         );
+    }
+
+    #[test]
+    fn keys_reject_duplicates_but_allow_nulls() {
+        let temp = TempDir::new();
+        let mut db = Database::create(temp.db()).unwrap();
+        run(
+            &mut db,
+            "CREATE TABLE t (id INTEGER PRIMARY KEY, email TEXT UNIQUE, a INTEGER, b INTEGER, UNIQUE (a, b))",
+        );
+        run(
+            &mut db,
+            "INSERT INTO t VALUES (1, 'x', 1, 1), (2, NULL, 1, 2)",
+        );
+        run(
+            &mut db,
+            "INSERT INTO t VALUES (3, NULL, NULL, 1), (4, NULL, NULL, 1)",
+        );
+        for sql in [
+            "INSERT INTO t VALUES (1, 'y', 9, 9)",
+            "INSERT INTO t VALUES (5, 'x', 9, 9)",
+            "INSERT INTO t VALUES (5, 'z', 1, 2)",
+            "INSERT INTO t VALUES (6, 'p', 7, 7), (6, 'q', 8, 8)",
+        ] {
+            assert!(
+                matches!(db.execute_sql(sql), Err(EngineError::Constraint(_))),
+                "{sql}"
+            );
+        }
+        assert!(matches!(
+            db.execute_sql("INSERT INTO t VALUES (NULL, 'n', 0, 0)"),
+            Err(EngineError::Type { .. })
+        ));
+        let root = db.catalog().table("t").unwrap().root_page.unwrap();
+        assert_eq!(table::scan(&mut db.pager, root).unwrap().len(), 4);
+    }
+
+    #[test]
+    fn composite_primary_key_columns_may_repeat_alone() {
+        let temp = TempDir::new();
+        let mut db = Database::create(temp.db()).unwrap();
+        run(
+            &mut db,
+            "CREATE TABLE t (a INTEGER, b INTEGER, PRIMARY KEY (a, b))",
+        );
+        run(&mut db, "INSERT INTO t VALUES (1, 1), (1, 2), (2, 1)");
+        assert!(matches!(
+            db.execute_sql("INSERT INTO t VALUES (1, 2)"),
+            Err(EngineError::Constraint(_))
+        ));
     }
 }
