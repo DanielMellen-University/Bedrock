@@ -992,92 +992,50 @@ mod tests {
     use super::*;
     use crate::ast::BinaryOp;
 
-    #[test]
-    fn precedence_and_or() {
-        // `AND` binds tighter than `OR`.
-        let expr = parse_expression("a OR b AND c").unwrap();
-        assert!(matches!(
-            expr,
-            Expr::Binary {
-                op: BinaryOp::Or,
-                ..
-            }
-        ));
-        if let Expr::Binary { right, .. } = expr {
-            assert!(matches!(
-                *right,
-                Expr::Binary {
-                    op: BinaryOp::And,
-                    ..
-                }
-            ));
+    fn binary(op: BinaryOp, left: Expr, right: Expr) -> Expr {
+        Expr::Binary {
+            op,
+            left: Box::new(left),
+            right: Box::new(right),
         }
     }
 
     #[test]
+    fn precedence_and_or() {
+        // `AND` binds tighter than `OR`.
+        assert_eq!(
+            parse_expression("a OR b AND c").unwrap(),
+            binary(
+                BinaryOp::Or,
+                Expr::column("a"),
+                binary(BinaryOp::And, Expr::column("b"), Expr::column("c")),
+            ),
+        );
+    }
+
+    #[test]
     fn arithmetic_precedence_mul_binds_tighter_than_add() {
+        let int = |value| Expr::Literal(Literal::Integer(value));
+
         // `1 + 2 * 3` parses as `1 + (2 * 3)`, not `(1 + 2) * 3`.
-        let expr = parse_expression("1 + 2 * 3").unwrap();
-        assert!(matches!(
-            expr,
-            Expr::Binary {
-                op: BinaryOp::Add,
-                ..
-            }
-        ));
-        if let Expr::Binary { right, .. } = expr {
-            assert!(matches!(
-                *right,
-                Expr::Binary {
-                    op: BinaryOp::Mul,
-                    ..
-                }
-            ));
-        }
+        assert_eq!(
+            parse_expression("1 + 2 * 3").unwrap(),
+            binary(BinaryOp::Add, int(1), binary(BinaryOp::Mul, int(2), int(3))),
+        );
         // The mirror: `1 * 2 + 3` parses as `(1 * 2) + 3`.
-        let expr = parse_expression("1 * 2 + 3").unwrap();
-        assert!(matches!(
-            expr,
-            Expr::Binary {
-                op: BinaryOp::Add,
-                ..
-            }
-        ));
-        if let Expr::Binary { left, .. } = expr {
-            assert!(matches!(
-                *left,
-                Expr::Binary {
-                    op: BinaryOp::Mul,
-                    ..
-                }
-            ));
-        }
-        // Comparison binds tighter than `AND`: `a > 1 AND b < 2` is
-        // `(a > 1) AND (b < 2)`.
-        let expr = parse_expression("a > 1 AND b < 2").unwrap();
-        assert!(matches!(
-            expr,
-            Expr::Binary {
-                op: BinaryOp::And,
-                ..
-            }
-        ));
-        if let Expr::Binary { left, right, .. } = expr {
-            assert!(matches!(
-                *left,
-                Expr::Binary {
-                    op: BinaryOp::Gt,
-                    ..
-                }
-            ));
-            assert!(matches!(
-                *right,
-                Expr::Binary {
-                    op: BinaryOp::Lt,
-                    ..
-                }
-            ));
-        }
+        assert_eq!(
+            parse_expression("1 * 2 + 3").unwrap(),
+            binary(BinaryOp::Add, binary(BinaryOp::Mul, int(1), int(2)), int(3)),
+        );
+        // Comparison binds tighter than `AND`.
+        assert_eq!(
+            parse_expression("a > 1 AND b < 2").unwrap(),
+            binary(
+                BinaryOp::And,
+                binary(BinaryOp::Gt, Expr::column("a"), int(1)),
+                binary(BinaryOp::Lt, Expr::column("b"), int(2)),
+            ),
+        );
     }
 
     #[test]
