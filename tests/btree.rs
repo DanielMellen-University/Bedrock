@@ -9,7 +9,7 @@ use std::{
 };
 
 use bedrock::{
-    btree::{BTree, Entry},
+    btree::{BTree, BTreeError, Entry, MAX_ENTRY_LEN, MAX_KEY_LEN},
     buffer_pool::BufferPool,
     pager::{PAGE_SIZE, Pager},
 };
@@ -218,4 +218,102 @@ fn two_trees_share_one_file_without_touching_each_other() {
     verify(&mut pool, evens, &even_oracle);
     verify(&mut pool, odds, &odd_oracle);
     assert_eq!(evens.get(&mut pool, &1u64.to_be_bytes()).unwrap(), None);
+}
+
+#[test]
+fn empty_and_single_entry_trees() {
+    let temp = TempDir::new();
+    let mut pool = temp.create(8);
+    let tree = BTree::create(&mut pool).unwrap();
+    verify(&mut pool, tree, &Oracle::new());
+    assert_eq!(tree.get(&mut pool, b"").unwrap(), None);
+
+    // The empty key and an empty value are both allowed.
+    tree.insert(&mut pool, b"", b"").unwrap();
+    let mut oracle = Oracle::from([(vec![], vec![])]);
+    verify(&mut pool, tree, &oracle);
+    tree.insert(&mut pool, b"only", b"one").unwrap();
+    oracle.insert(b"only".to_vec(), b"one".to_vec());
+    verify(&mut pool, tree, &oracle);
+    assert_eq!(tree.check(&mut pool).unwrap().height, 1);
+}
+
+#[test]
+fn a_leaf_splits_exactly_when_it_overflows() {
+    let temp = TempDir::new();
+    let mut pool = temp.create(8);
+    let tree = BTree::create(&mut pool).unwrap();
+    let mut oracle = Oracle::new();
+    for n in 0..4u8 {
+        let value = vec![n; MAX_ENTRY_LEN - 1];
+        tree.insert(&mut pool, &[n], &value).unwrap();
+        oracle.insert(vec![n], value);
+    }
+    // Four largest entries fill the root leaf to the last byte.
+    assert_eq!(tree.check(&mut pool).unwrap().height, 1);
+    tree.insert(&mut pool, &[4], b"x").unwrap();
+    oracle.insert(vec![4], b"x".to_vec());
+    let shape = tree.check(&mut pool).unwrap();
+    assert_eq!((shape.height, shape.leaf_pages), (2, 2));
+    verify(&mut pool, tree, &oracle);
+}
+
+#[test]
+fn largest_keys_and_entries_are_accepted_and_one_more_byte_is_not() {
+    let temp = TempDir::new();
+    let mut pool = temp.create(8);
+    let tree = BTree::create(&mut pool).unwrap();
+    let mut oracle = Oracle::new();
+    for n in 0..40u8 {
+        let key = vec![n; MAX_KEY_LEN];
+        let value = vec![!n; MAX_ENTRY_LEN - MAX_KEY_LEN];
+        tree.insert(&mut pool, &key, &value).unwrap();
+        oracle.insert(key, value);
+    }
+    verify(&mut pool, tree, &oracle);
+    assert!(matches!(
+        tree.insert(&mut pool, &[0; MAX_KEY_LEN + 1], b""),
+        Err(BTreeError::KeyTooLarge(_))
+    ));
+    assert!(matches!(
+        tree.insert(&mut pool, b"k", &[0; MAX_ENTRY_LEN]),
+        Err(BTreeError::EntryTooLarge(_))
+    ));
+    verify(&mut pool, tree, &oracle);
+}
+
+#[test]
+fn overwrites_replace_values_even_when_they_grow() {
+    let temp = TempDir::new();
+    let mut pool = temp.create(16);
+    let mut rng = Rng(99);
+    let keys = numbered((0..2000).map(|_| rng.next() % 3000));
+    let (tree, mut oracle) = insert_and_verify(&mut pool, &keys);
+    let leaves_before = tree.check(&mut pool).unwrap().leaf_pages;
+    // Bigger values force splits during updates.
+    for key in keys.iter().rev() {
+        let value = vec![key[7]; 200];
+        let old = tree.insert(&mut pool, key, &value).unwrap();
+        assert_eq!(old, oracle.insert(key.clone(), value));
+    }
+    verify(&mut pool, tree, &oracle);
+    assert!(tree.check(&mut pool).unwrap().leaf_pages > leaves_before);
+}
+
+#[test]
+fn missing_keys_are_not_found_on_any_side() {
+    let temp = TempDir::new();
+    let mut pool = temp.create(16);
+    let keys = numbered((1..2000).map(|n| n * 10));
+    let (tree, _) = insert_and_verify(&mut pool, &keys);
+    for probe in [0u64, 5, 15, 9_995, 19_991, 20_000, u64::MAX] {
+        assert_eq!(tree.get(&mut pool, &probe.to_be_bytes()).unwrap(), None);
+    }
+    // Prefixes and extensions of a stored key are different keys.
+    let stored = 500u64.to_be_bytes();
+    assert_eq!(tree.get(&mut pool, &stored[..7]).unwrap(), None);
+    assert_eq!(
+        tree.get(&mut pool, &[&stored[..], &[0]].concat()).unwrap(),
+        None
+    );
 }
