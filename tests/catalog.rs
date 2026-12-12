@@ -444,7 +444,7 @@ fn a_wrong_version_or_length_is_caught_even_with_a_good_checksum() {
     assert_corrupt(&mut pager);
 }
 
-/// Like `reseal›, but for a length that is out of range, so the checksum is
+/// Like `reseal`, but for a length that is out of range, so the checksum is
 /// just filled with something.
 fn reseal_without_reading(page: &mut [u8; PAGE_SIZE]) {
     page[20..24].copy_from_slice(&0xdead_beef_u32.to_le_bytes());
