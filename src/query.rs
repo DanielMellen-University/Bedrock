@@ -7,7 +7,7 @@
 use std::cmp::Ordering;
 
 use crate::{
-    ast::{Expr, Select, SelectItem},
+    ast::{Expr, Literal, OrderBy, Select, SelectItem},
     engine::{EngineError, QueryResult},
     eval::{EvalError, Scope, eval, is_true, to_sql},
     table::Row,
@@ -147,6 +147,59 @@ fn star_column(column: &crate::eval::ScopeColumn) -> (String, Expr) {
             name: column.name.clone(),
         },
     )
+}
+
+impl Projection {
+    /// Turn the `ORDER BY` terms of a query into sort keys.
+    ///
+    /// A bare name that matches an output column name or alias sorts by that
+    /// column, an integer literal sorts by the output column at that
+    /// 1-based position, and anything else is an expression over the source
+    /// row. Unknown columns are reported even when no rows match.
+    pub fn sort_keys(
+        &self,
+        order_by: &[OrderBy],
+        scope: &Scope,
+    ) -> Result<Vec<SortKey>, EngineError> {
+        order_by
+            .iter()
+            .map(|term| {
+                let source = match &term.expr {
+                    Expr::Literal(Literal::Integer(position)) => {
+                        let index = usize::try_from(*position)
+                            .ok()
+                            .and_then(|position| position.checked_sub(1))
+                            .filter(|index| *index < self.columns.len());
+                        KeySource::Output(index.ok_or_else(|| {
+                            EngineError::Invalid(format!(
+                                "ORDER BY position {position} is not in the select list"
+                            ))
+                        })?)
+                    }
+                    Expr::Column { table: None, name } => {
+                        match self
+                            .columns
+                            .iter()
+                            .position(|(output, _)| output.eq_ignore_ascii_case(name))
+                        {
+                            Some(index) => KeySource::Output(index),
+                            None => self.source_key(&term.expr, scope)?,
+                        }
+                    }
+                    expr => self.source_key(expr, scope)?,
+                };
+                Ok(SortKey {
+                    source,
+                    descending: term.descending,
+                })
+            })
+            .collect()
+    }
+
+    fn source_key(&self, expr: &Expr, scope: &Scope) -> Result<KeySource, EngineError> {
+        check(expr, scope)?;
+        Ok(KeySource::Expr(expr.clone()))
+    }
 }
 
 /// The `OFFSET` and `LIMIT` of a query: how many rows to skip, then the
@@ -387,5 +440,75 @@ mod tests {
             compare_keys(&keys, &[int(1), int(5)], &[int(1), int(5)]),
             Ordering::Equal
         );
+    }
+    fn keys(sql: &str) -> Result<Vec<SortKey>, EngineError> {
+        let select = select(sql);
+        let scope = Scope::for_table("t", ["id", "name", "score"]);
+        let projection = Projection::new(&select.items, &scope)?;
+        projection.sort_keys(&select.order_by, &scope)
+    }
+
+    fn column(table: Option<&str>, name: &str) -> Expr {
+        Expr::Column {
+            table: table.map(str::to_string),
+            name: name.to_string(),
+        }
+    }
+
+    #[test]
+    fn names_and_aliases_sort_by_the_output_column() {
+        let found = keys("SELECT name, score AS s FROM t ORDER BY s DESC, NAME").unwrap();
+        assert_eq!(
+            found,
+            [
+                SortKey {
+                    source: KeySource::Output(1),
+                    descending: true
+                },
+                SortKey {
+                    source: KeySource::Output(0),
+                    descending: false
+                },
+            ]
+        );
+    }
+
+    #[test]
+    fn an_alias_wins_over_a_source_column_of_the_same_name() {
+        let found = keys("SELECT -id AS name FROM t ORDER BY name").unwrap();
+        assert_eq!(found[0].source, KeySource::Output(0));
+    }
+
+    #[test]
+    fn positions_count_from_one() {
+        let found = keys("SELECT id, name FROM t ORDER BY 2, 1 DESC").unwrap();
+        assert_eq!(found[0].source, KeySource::Output(1));
+        assert_eq!(found[1].source, KeySource::Output(0));
+        for sql in ["SELECT id FROM t ORDER BY 0", "SELECT id FROM t ORDER BY 2"] {
+            assert!(matches!(keys(sql), Err(EngineError::Invalid(_))), "{sql}");
+        }
+    }
+
+    #[test]
+    fn other_terms_read_the_source_row() {
+        let found = keys("SELECT id FROM t ORDER BY score, t.name, id + 1").unwrap();
+        assert_eq!(found[0].source, KeySource::Expr(column(None, "score")));
+        assert_eq!(found[1].source, KeySource::Expr(column(Some("t"), "name")));
+        assert!(matches!(
+            found[2].source,
+            KeySource::Expr(Expr::Binary { .. })
+        ));
+    }
+
+    #[test]
+    fn unknown_columns_are_reported() {
+        assert!(matches!(
+            keys("SELECT id FROM t ORDER BY nope"),
+            Err(EngineError::Eval(EvalError::NoSuchColumn(_)))
+        ));
+        assert!(matches!(
+            keys("SELECT id FROM t ORDER BY nope + 1"),
+            Err(EngineError::Eval(EvalError::NoSuchColumn(_)))
+        ));
     }
 }
