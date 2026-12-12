@@ -415,6 +415,306 @@ impl Catalog {
     }
 }
 
+const FLAG_PRIMARY_KEY: u8 = 1;
+const FLAG_NOT_NULL: u8 = 2;
+const FLAG_UNIQUE: u8 = 4;
+
+fn put_count(out: &mut Vec<u8>, count: usize) -> Result<(), CatalogError> {
+    let count = u32::try_from(count).map_err(|_| CatalogError::TooLarge("list"))?;
+    out.extend_from_slice(&count.to_le_bytes());
+    Ok(())
+}
+
+fn put_str(out: &mut Vec<u8>, text: &str) -> Result<(), CatalogError> {
+    put_count(out, text.len()).map_err(|_| CatalogError::TooLarge("name"))?;
+    out.extend_from_slice(text.as_bytes());
+    Ok(())
+}
+
+fn put_strs(out: &mut Vec<u8>, texts: &[String]) -> Result<(), CatalogError> {
+    put_count(out, texts.len())?;
+    for text in texts {
+        put_str(out, text)?;
+    }
+    Ok(())
+}
+
+fn put_root(out: &mut Vec<u8>, root: Option<u64>) {
+    match root {
+        None => out.push(0),
+        Some(page) => {
+            out.push(1);
+            out.extend_from_slice(&page.to_le_bytes());
+        }
+    }
+}
+
+fn put_table(out: &mut Vec<u8>, table: &TableSchema) -> Result<(), CatalogError> {
+    put_str(out, &table.name)?;
+    put_root(out, table.root_page);
+    put_count(out, table.columns.len())?;
+    for column in &table.columns {
+        put_str(out, &column.name)?;
+        out.push(column.column_type.tag());
+        let mut flags = 0;
+        if column.primary_key {
+            flags |= FLAG_PRIMARY_KEY;
+        }
+        if column.not_null {
+            flags |= FLAG_NOT_NULL;
+        }
+        if column.unique {
+            flags |= FLAG_UNIQUE;
+        }
+        out.push(flags);
+        match &column.default {
+            None => out.push(0),
+            Some(value) => {
+                out.push(1);
+                value
+                    .encode(out)
+                    .map_err(|_| CatalogError::TooLarge("default value"))?;
+            }
+        }
+    }
+    put_strs(out, &table.primary_key)?;
+    put_count(out, table.unique_keys.len())?;
+    for key in &table.unique_keys {
+        put_strs(out, key)?;
+    }
+    Ok(())
+}
+
+fn put_index(out: &mut Vec<u8>, index: &IndexSchema) -> Result<(), CatalogError> {
+    put_str(out, &index.name)?;
+    put_str(out, &index.table)?;
+    out.push(u8::from(index.unique));
+    put_root(out, index.root_page);
+    put_strs(out, &index.columns)
+}
+
+fn corrupt<T>(reason: &str) -> Result<T, CatalogError> {
+    Err(CatalogError::Corrupt(reason.to_string()))
+}
+
+struct Reader<'a> {
+    buf: &'a [u8],
+    pos: usize,
+}
+
+impl<'a> Reader<'a> {
+    fn take(&mut self, len: usize) -> Result<&'a [u8], CatalogError> {
+        let end = self
+            .pos
+            .checked_add(len)
+            .filter(|&end| end <= self.buf.len());
+        let Some(end) = end else {
+            return corrupt("catalog data ends early");
+        };
+        let bytes = &self.buf[self.pos..end];
+        self.pos = end;
+        Ok(bytes)
+    }
+
+    fn u8(&mut self) -> Result<u8, CatalogError> {
+        Ok(self.take(1)?[0])
+    }
+
+    fn u32(&mut self) -> Result<u32, CatalogError> {
+        let mut bytes = [0; 4];
+        bytes.copy_from_slice(self.take(4)?);
+        Ok(u32::from_le_bytes(bytes))
+    }
+
+    fn count(&mut self) -> Result<usize, CatalogError> {
+        Ok(self.u32()? as usize)
+    }
+
+    fn string(&mut self) -> Result<String, CatalogError> {
+        let len = self.count()?;
+        match std::str::from_utf8(self.take(len)?) {
+            Ok(text) => Ok(text.to_string()),
+            Err(_) => corrupt("a name is not valid UTF-8"),
+        }
+    }
+
+    fn strings(&mut self) -> Result<Vec<String>, CatalogError> {
+        let count = self.count()?;
+        let mut texts = Vec::new();
+        for _ in 0..count {
+            texts.push(self.string()?);
+        }
+        Ok(texts)
+    }
+
+    fn root(&mut self) -> Result<Option<u64>, CatalogError> {
+        match self.u8()? {
+            0 => Ok(None),
+            1 => {
+                let mut bytes = [0; 8];
+                bytes.copy_from_slice(self.take(8)?);
+                Ok(Some(u64::from_le_bytes(bytes)))
+            }
+            _ => corrupt("bad root page flag"),
+        }
+    }
+
+    fn column(&mut self) -> Result<ColumnSchema, CatalogError> {
+        let name = self.string()?;
+        let Some(column_type) = ColumnType::from_tag(self.u8()?) else {
+            return corrupt("unknown column type");
+        };
+        let flags = self.u8()?;
+        if flags & !(FLAG_PRIMARY_KEY | FLAG_NOT_NULL | FLAG_UNIQUE) != 0 {
+            return corrupt("unknown column flags");
+        }
+        let default = match self.u8()? {
+            0 => None,
+            1 => {
+                let (value, used) = Value::decode(&self.buf[self.pos..])
+                    .map_err(|error| CatalogError::Corrupt(error.to_string()))?;
+                self.pos += used;
+                Some(value)
+            }
+            _ => return corrupt("bad default flag"),
+        };
+        Ok(ColumnSchema {
+            name,
+            column_type,
+            primary_key: flags & FLAG_PRIMARY_KEY != 0,
+            not_null: flags & FLAG_NOT_NULL != 0,
+            unique: flags & FLAG_UNIQUE != 0,
+            default,
+        })
+    }
+
+    fn table(&mut self) -> Result<TableSchema, CatalogError> {
+        let name = self.string()?;
+        let root_page = self.root()?;
+        let column_count = self.count()?;
+        let mut columns = Vec::new();
+        for _ in 0..column_count {
+            columns.push(self.column()?);
+        }
+        let primary_key = self.strings()?;
+        let key_count = self.count()?;
+        let mut unique_keys = Vec::new();
+        for _ in 0..key_count {
+            unique_keys.push(self.strings()?);
+        }
+        Ok(TableSchema {
+            name,
+            columns,
+            primary_key,
+            unique_keys,
+            root_page,
+        })
+    }
+
+    fn index(&mut self) -> Result<IndexSchema, CatalogError> {
+        let name = self.string()?;
+        let table = self.string()?;
+        let unique = match self.u8()? {
+            0 => false,
+            1 => true,
+            _ => return corrupt("bad unique flag"),
+        };
+        let root_page = self.root()?;
+        let columns = self.strings()?;
+        Ok(IndexSchema {
+            name,
+            table,
+            columns,
+            unique,
+            root_page,
+        })
+    }
+}
+
+impl Catalog {
+    /// The catalog as bytes: a `u32› table count and the tables, then a `u32›
+    /// index count and the indexes. Text is a `u32› length and UTF-8 bytes.
+    pub fn to_bytes(&self) -> Result<Vec<u8>, CatalogError> {
+        let mut out = Vec::new();
+        put_count(&mut out, self.tables.len())?;
+        for table in &self.tables {
+            put_table(&mut out, table)?;
+        }
+        put_count(&mut out, self.indexes.len())?;
+        for index in &self.indexes {
+            put_index(&mut out, index)?;
+        }
+        Ok(out)
+    }
+
+    /// Read a catalog written by [`Catalog::to_bytes›]. Damaged or inconsistent
+    /// bytes give `CatalogError::Corrupt›.
+    pub fn from_bytes(bytes: &[u8]) -> Result<Catalog, CatalogError> {
+        let mut reader = Reader { buf: bytes, pos: 0 };
+        let mut catalog = Catalog::new();
+        for _ in 0..reader.count()? {
+            catalog.tables.push(reader.table()?);
+        }
+        for _ in 0..reader.count()? {
+            catalog.indexes.push(reader.index()?);
+        }
+        if reader.pos != bytes.len() {
+            return corrupt("bytes left after the last index");
+        }
+        catalog.check()?;
+        Ok(catalog)
+    }
+
+    /// Check what the byte format cannot: unique names and references.
+    fn check(&self) -> Result<(), CatalogError> {
+        for (i, table) in self.tables.iter().enumerate() {
+            if self.tables[..i]
+                .iter()
+                .any(|other| same(&other.name, &table.name))
+            {
+                return corrupt("two tables share a name");
+            }
+            if table.columns.is_empty() {
+                return corrupt("a table has no columns");
+            }
+            for (j, column) in table.columns.iter().enumerate() {
+                if table.columns[..j]
+                    .iter()
+                    .any(|other| same(&other.name, &column.name))
+                {
+                    return corrupt("two columns share a name");
+                }
+            }
+            let keys = std::iter::once(&table.primary_key).chain(&table.unique_keys);
+            for key in keys {
+                if key.iter().any(|name| table.column(name).is_none()) {
+                    return corrupt("a key names a missing column");
+                }
+            }
+        }
+        for (i, index) in self.indexes.iter().enumerate() {
+            if self.indexes[..i]
+                .iter()
+                .any(|other| same(&other.name, &index.name))
+            {
+                return corrupt("two indexes share a name");
+            }
+            let Some(table) = self.table(&index.table) else {
+                return corrupt("an index names a missing table");
+            };
+            if index.columns.is_empty()
+                || index
+                    .columns
+                    .iter()
+                    .any(|name| table.column(name).is_none())
+            {
+                return corrupt("an index names a missing column");
+            }
+        }
+        Ok(())
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -702,5 +1002,107 @@ mod tests {
             Err(CatalogError::NoSuchIndex(_))
         ));
         assert!(!catalog.remove_index("a", true).unwrap());
+    }
+
+    fn busy_catalog() -> Catalog {
+        let mut catalog = catalog_with_users();
+        catalog
+            .add_table(&create_table(
+                "CREATE TABLE misc (a INTEGER DEFAULT -3, b REAL DEFAULT 1.5, c TEXT DEFAULT 'é', \
+                 d BLOB DEFAULT x'00ff', e TEXT NOT NULL, f INTEGER, PRIMARY KEY (a, e), \
+                 UNIQUE (b, c), UNIQUE (d))",
+            ))
+            .unwrap();
+        catalog
+            .add_index(&create_index("CREATE UNIQUE INDEX i ON misc (e, f)"))
+            .unwrap();
+        catalog
+            .add_index(&create_index("CREATE INDEX j ON users (name)"))
+            .unwrap();
+        catalog.tables[0].root_page = Some(7);
+        catalog.indexes[1].root_page = Some(u64::MAX);
+        catalog
+    }
+
+    #[test]
+    fn bytes_round_trip() {
+        let catalog = busy_catalog();
+        let bytes = catalog.to_bytes().unwrap();
+        let back = Catalog::from_bytes(&bytes).unwrap();
+        assert_eq!(back.tables(), catalog.tables());
+        assert_eq!(back.indexes(), catalog.indexes());
+        assert_eq!(back.to_bytes().unwrap(), bytes);
+    }
+
+    #[test]
+    fn an_empty_catalog_round_trips() {
+        let bytes = Catalog::new().to_bytes().unwrap();
+        let back = Catalog::from_bytes(&bytes).unwrap();
+        assert!(back.tables().is_empty() && back.indexes().is_empty());
+    }
+
+    #[test]
+    fn every_truncation_is_an_error() {
+        let bytes = busy_catalog().to_bytes().unwrap();
+        for len in 0..bytes.len() {
+            assert!(
+                matches!(
+                    Catalog::from_bytes(&bytes[..len]),
+                    Err(CatalogError::Corrupt(_))
+                ),
+                "length {len}"
+            );
+        }
+    }
+
+    #[test]
+    fn extra_bytes_are_an_error() {
+        let mut bytes = busy_catalog().to_bytes().unwrap();
+        bytes.push(0);
+        assert!(matches!(
+            Catalog::from_bytes(&bytes),
+            Err(CatalogError::Corrupt(_))
+        ));
+    }
+
+    #[test]
+    fn inconsistent_definitions_are_an_error() {
+        let mut missing_table = busy_catalog();
+        missing_table.indexes[0].table = "gone".to_string();
+        let mut missing_column = busy_catalog();
+        missing_column.indexes[0].columns = vec!["gone".to_string()];
+        let mut repeated = busy_catalog();
+        repeated.tables.push(repeated.tables[0].clone());
+        let mut bad_key = busy_catalog();
+        bad_key.tables[0].primary_key = vec!["gone".to_string()];
+        for catalog in [missing_table, missing_column, repeated, bad_key] {
+            let bytes = catalog.to_bytes().unwrap();
+            assert!(matches!(
+                Catalog::from_bytes(&bytes),
+                Err(CatalogError::Corrupt(_))
+            ));
+        }
+    }
+
+    #[test]
+    fn unknown_column_types_and_flags_are_an_error() {
+        let mut catalog = Catalog::new();
+        catalog
+            .add_table(&create_table("CREATE TABLE t (a INTEGER)"))
+            .unwrap();
+        let bytes = catalog.to_bytes().unwrap();
+        // 4 byte count, 4 + 1 byte name, 1 byte root flag, 4 byte column
+        // count, 4 + 1 byte column name, then the type and the flags.
+        let type_at = 4 + 5 + 1 + 4 + 5;
+        let mut bad_type = bytes.clone();
+        bad_type[type_at] = 9;
+        let mut bad_flags = bytes;
+        bad_flags[type_at + 1] = 0x80;
+        for damaged in [bad_type, bad_flags] {
+            assert!(matches!(
+                Catalog::from_bytes(&damaged),
+                Err(CatalogError::Corrupt(_))
+            ));
+        }
     }
 }
