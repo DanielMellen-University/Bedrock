@@ -233,7 +233,12 @@ id | name
 ```
 
 Statements end with a semicolon and may span lines. `.help` lists what is
-supported and `.quit` or `.exit` leaves. Piped input runs as a script with
+supported and `.quit` or `.exit` leaves. Shell extras: `.tables` lists
+tables, `.schema [TABLE]` prints the `CREATE TABLE` for one table or all
+of them, `.timer on|off` prints how long each statement takes, and
+`.import FILE TABLE` imports a CSV file whose first row names the columns
+to fill (quoted fields, `NULL` for unquoted empty fields, one statement so
+a bad row imports nothing). Piped input runs as a script with
 no prompts, so `cargo run -- shop.db < setup.sql` works too. A failed
 statement prints an error and the session goes on; a script with any error
 exits with status 1.
