@@ -21,7 +21,7 @@
 //! The tree reads and writes through the pool, so changes reach the file when
 //! the pool is flushed. Writes do not go through the write-ahead log yet.
 
-use std::{fmt, io};
+use std::{fmt, io, ops::Bound};
 
 use crate::{
     buffer_pool::{BufferPool, Page},
@@ -381,6 +381,22 @@ fn insert_below(
     }
 }
 
+fn after_start(key: &[u8], start: Bound<&[u8]>) -> bool {
+    match start {
+        Bound::Included(s) => key >= s,
+        Bound::Excluded(s) => key > s,
+        Bound::Unbounded => true,
+    }
+}
+
+fn before_end(key: &[u8], end: Bound<&[u8]>) -> bool {
+    match end {
+        Bound::Included(e) => key <= e,
+        Bound::Excluded(e) => key < e,
+        Bound::Unbounded => true,
+    }
+}
+
 /// A handle to one B-tree, named by its root page.
 ///
 /// The handle holds no pages itself. Every call reads and writes through the
@@ -461,6 +477,66 @@ impl BTree {
             )?;
         }
         Ok(old)
+    }
+
+    /// Entries with keys between `start` and `end`, in key order.
+    ///
+    /// The walk goes down to the leaf that holds `start` and then follows leaf
+    /// links to the right until a key passes `end`.
+    pub fn range(
+        &self,
+        pool: &mut BufferPool,
+        start: Bound<&[u8]>,
+        end: Bound<&[u8]>,
+    ) -> Result<Vec<Entry>, BTreeError> {
+        let mut number = self.root;
+        let mut depth = 0;
+        let (mut entries, mut next) = loop {
+            match read_node(pool, number)? {
+                Node::Leaf { entries, next } => break (entries, next),
+                Node::Internal { first, cells } => {
+                    number = match start {
+                        Bound::Included(key) | Bound::Excluded(key) => {
+                            child_for(first, &cells, key)
+                        }
+                        Bound::Unbounded => first,
+                    };
+                }
+            }
+            depth += 1;
+            if depth > MAX_DEPTH {
+                return corrupt(number, "tree is deeper than any real tree");
+            }
+        };
+        let mut found = Vec::new();
+        let mut leaves = 1;
+        loop {
+            for (key, value) in entries {
+                if !after_start(&key, start) {
+                    continue;
+                }
+                if !before_end(&key, end) {
+                    return Ok(found);
+                }
+                found.push((key, value));
+            }
+            if next == NO_PAGE {
+                return Ok(found);
+            }
+            leaves += 1;
+            if leaves > pool.page_count() {
+                return corrupt(next, "leaf links loop");
+            }
+            (entries, next) = match read_node(pool, next)? {
+                Node::Leaf { entries, next } => (entries, next),
+                Node::Internal { .. } => return corrupt(next, "leaf links to an internal node"),
+            };
+        }
+    }
+
+    /// Every entry in key order.
+    pub fn entries(&self, pool: &mut BufferPool) -> Result<Vec<Entry>, BTreeError> {
+        self.range(pool, Bound::Unbounded, Bound::Unbounded)
     }
 }
 
@@ -727,5 +803,41 @@ mod tests {
             );
         }
         assert_eq!(tree.get(&mut pool, &key(120)).unwrap(), None);
+    }
+
+    #[test]
+    fn range_honors_each_kind_of_bound() {
+        let temp = TempDir::new();
+        let mut pool = temp.pool();
+        let tree = BTree::create(&mut pool).unwrap();
+        assert!(tree.entries(&mut pool).unwrap().is_empty());
+        for n in (0..300u16).rev() {
+            tree.insert(&mut pool, &n.to_be_bytes(), &[0; 40]).unwrap();
+        }
+        let keys = |start: Bound<u16>, end: Bound<u16>, pool: &mut BufferPool| {
+            let start = start.map(u16::to_be_bytes);
+            let end = end.map(u16::to_be_bytes);
+            tree.range(
+                pool,
+                start.as_ref().map(|k| k.as_slice()),
+                end.as_ref().map(|k| k.as_slice()),
+            )
+            .unwrap()
+            .into_iter()
+            .map(|(k, _)| u16::from_be_bytes([k[0], k[1]]))
+            .collect::<Vec<_>>()
+        };
+        use Bound::{Excluded, Included, Unbounded};
+        assert_eq!(keys(Included(10), Excluded(13), &mut pool), [10, 11, 12]);
+        assert_eq!(keys(Excluded(10), Included(13), &mut pool), [11, 12, 13]);
+        assert_eq!(keys(Included(298), Unbounded, &mut pool), [298, 299]);
+        assert_eq!(keys(Unbounded, Excluded(2), &mut pool), [0, 1]);
+        assert!(keys(Included(400), Unbounded, &mut pool).is_empty());
+        assert!(keys(Excluded(5), Excluded(6), &mut pool).is_empty());
+        assert_eq!(keys(Unbounded, Unbounded, &mut pool).len(), 300);
+        assert_eq!(
+            keys(Included(0), Included(299), &mut pool),
+            (0..300).collect::<Vec<_>>()
+        );
     }
 }
