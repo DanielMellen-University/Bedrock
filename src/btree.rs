@@ -260,11 +260,124 @@ fn read_node(pool: &mut BufferPool, number: u64) -> Result<Node, BTreeError> {
     Node::decode(number, pool.read_page(number)?)
 }
 
+fn write_node(pool: &mut BufferPool, number: u64, node: &Node) -> Result<(), BTreeError> {
+    *pool.edit_page(number)? = node.encode();
+    Ok(())
+}
+
 /// The child of an internal node that holds `key`.
 fn child_for(first: u64, cells: &[(Vec<u8>, u64)], key: &[u8]) -> u64 {
     match cells.partition_point(|(cell, _)| cell.as_slice() <= key) {
         0 => first,
         i => cells[i - 1].1,
+    }
+}
+
+/// Where to cut an overfull node: the first cell at which the cells before
+/// it hold at least half the bytes.
+fn split_point(lens: &[usize]) -> usize {
+    let total: usize = lens.iter().sum();
+    let mut left = 0;
+    for (i, len) in lens.iter().enumerate() {
+        if left * 2 >= total {
+            return i;
+        }
+        left += len;
+    }
+    lens.len()
+}
+
+/// Write a node back to its page, or split it if it no longer fits.
+///
+/// A split keeps the lower half on `number` and moves the upper half to a new
+/// page. It returns the first key of the new page and its number, for the
+/// parent to add.
+fn store(
+    pool: &mut BufferPool,
+    number: u64,
+    node: Node,
+) -> Result<Option<(Vec<u8>, u64)>, BTreeError> {
+    if node.body_len() <= BODY_MAX {
+        write_node(pool, number, &node)?;
+        return Ok(None);
+    }
+    match node {
+        Node::Leaf { mut entries, next } => {
+            let lens: Vec<usize> = entries.iter().map(|(k, v)| leaf_cell_len(k, v)).collect();
+            let upper = entries.split_off(split_point(&lens));
+            let separator = upper[0].0.clone();
+            let right = pool.append_page(
+                &Node::Leaf {
+                    entries: upper,
+                    next,
+                }
+                .encode(),
+            )?;
+            write_node(
+                pool,
+                number,
+                &Node::Leaf {
+                    entries,
+                    next: right,
+                },
+            )?;
+            Ok(Some((separator, right)))
+        }
+        Node::Internal { first, mut cells } => {
+            let lens: Vec<usize> = cells.iter().map(|(k, _)| internal_cell_len(k)).collect();
+            let mut upper = cells.split_off(split_point(&lens));
+            // The middle key moves up to the parent; its child becomes the
+            // first child of the new node.
+            let (separator, upper_first) = upper.remove(0);
+            let right = pool.append_page(
+                &Node::Internal {
+                    first: upper_first,
+                    cells: upper,
+                }
+                .encode(),
+            )?;
+            write_node(pool, number, &Node::Internal { first, cells })?;
+            Ok(Some((separator, right)))
+        }
+    }
+}
+
+type InsertResult = Result<(Option<Vec<u8>>, Option<(Vec<u8>, u64)>), BTreeError>;
+
+/// Insert below `number` and return the old value plus any split for the
+/// caller to add to its own node.
+fn insert_below(
+    pool: &mut BufferPool,
+    number: u64,
+    key: &[u8],
+    value: &[u8],
+    depth: usize,
+) -> InsertResult {
+    if depth > MAX_DEPTH {
+        return corrupt(number, "tree is deeper than any real tree");
+    }
+    match read_node(pool, number)? {
+        Node::Leaf { mut entries, next } => {
+            let old = match entries.binary_search_by(|(k, _)| k.as_slice().cmp(key)) {
+                Ok(i) => Some(std::mem::replace(&mut entries[i].1, value.to_vec())),
+                Err(i) => {
+                    entries.insert(i, (key.to_vec(), value.to_vec()));
+                    None
+                }
+            };
+            let split = store(pool, number, Node::Leaf { entries, next })?;
+            Ok((old, split))
+        }
+        Node::Internal { first, mut cells } => {
+            let i = cells.partition_point(|(cell, _)| cell.as_slice() <= key);
+            let child = if i == 0 { first } else { cells[i - 1].1 };
+            let (old, split) = insert_below(pool, child, key, value, depth + 1)?;
+            let Some(new_cell) = split else {
+                return Ok((old, None));
+            };
+            cells.insert(i, new_cell);
+            Ok((old, store(pool, number, Node::Internal { first, cells })?))
+        }
     }
 }
 
@@ -315,6 +428,39 @@ impl BTree {
             }
         }
         corrupt(number, "tree is deeper than any real tree")
+    }
+
+    /// Insert `key` with `value`, returning the value it replaced.
+    ///
+    /// Full nodes split on the way back up. When the root splits, its
+    /// contents move to a new page and the root becomes an internal node over
+    /// the two halves, so the root page number does not change.
+    pub fn insert(
+        &self,
+        pool: &mut BufferPool,
+        key: &[u8],
+        value: &[u8],
+    ) -> Result<Option<Vec<u8>>, BTreeError> {
+        if key.len() > MAX_KEY_LEN {
+            return Err(BTreeError::KeyTooLarge(key.len()));
+        }
+        if key.len() + value.len() > MAX_ENTRY_LEN {
+            return Err(BTreeError::EntryTooLarge(key.len() + value.len()));
+        }
+        let (old, split) = insert_below(pool, self.root, key, value, 0)?;
+        if let Some(cell) = split {
+            let lower = *pool.read_page(self.root)?;
+            let first = pool.append_page(&lower)?;
+            write_node(
+                pool,
+                self.root,
+                &Node::Internal {
+                    first,
+                    cells: vec![cell],
+                },
+            )?;
+        }
+        Ok(old)
     }
 }
 
@@ -455,5 +601,106 @@ mod tests {
             Err(BTreeError::Corrupt(_))
         ));
         assert!(matches!(BTree::open(&mut pool, 2), Err(BTreeError::Io(_))));
+    }
+
+    /// Levels from the root down the leftmost path.
+    fn height(pool: &mut BufferPool, tree: BTree) -> usize {
+        let mut number = tree.root();
+        let mut levels = 1;
+        while let Node::Internal { first, .. } = read_node(pool, number).unwrap() {
+            number = first;
+            levels += 1;
+        }
+        levels
+    }
+
+    #[test]
+    fn insert_returns_the_value_it_replaced() {
+        let temp = TempDir::new();
+        let mut pool = temp.pool();
+        let tree = BTree::create(&mut pool).unwrap();
+        assert_eq!(tree.insert(&mut pool, b"k", b"one").unwrap(), None);
+        assert_eq!(tree.insert(&mut pool, b"j", b"other").unwrap(), None);
+        assert_eq!(
+            tree.insert(&mut pool, b"k", b"two").unwrap(),
+            Some(b"one".to_vec())
+        );
+        assert_eq!(tree.get(&mut pool, b"k").unwrap(), Some(b"two".to_vec()));
+        assert_eq!(tree.get(&mut pool, b"j").unwrap(), Some(b"other".to_vec()));
+    }
+
+    #[test]
+    fn rejects_oversized_keys_and_entries_without_writing() {
+        let temp = TempDir::new();
+        let mut pool = temp.pool();
+        let tree = BTree::create(&mut pool).unwrap();
+        let pages = pool.page_count();
+        let long_key = vec![1; MAX_KEY_LEN + 1];
+        assert!(matches!(
+            tree.insert(&mut pool, &long_key, b""),
+            Err(BTreeError::KeyTooLarge(len)) if len == MAX_KEY_LEN + 1
+        ));
+        assert!(matches!(
+            tree.insert(&mut pool, b"k", &[0; MAX_ENTRY_LEN]),
+            Err(BTreeError::EntryTooLarge(len)) if len == MAX_ENTRY_LEN + 1
+        ));
+        assert_eq!(pool.page_count(), pages);
+        assert_eq!(
+            read_node(&mut pool, tree.root()).unwrap(),
+            Node::Leaf {
+                entries: vec![],
+                next: NO_PAGE
+            }
+        );
+    }
+
+    #[test]
+    fn a_full_root_leaf_splits_but_keeps_its_page_number() {
+        let temp = TempDir::new();
+        let mut pool = temp.pool();
+        let tree = BTree::create(&mut pool).unwrap();
+        let value = |n: u8| vec![n; MAX_ENTRY_LEN - 1];
+        for n in 0..4 {
+            tree.insert(&mut pool, &[n], &value(n)).unwrap();
+        }
+        assert_eq!(height(&mut pool, tree), 1);
+        tree.insert(&mut pool, &[4], &value(4)).unwrap();
+        assert_eq!(height(&mut pool, tree), 2);
+        let Node::Internal { first, cells } = read_node(&mut pool, tree.root()).unwrap() else {
+            panic!("root should be internal");
+        };
+        assert_eq!(cells.len(), 1);
+        let Node::Leaf { next, .. } = read_node(&mut pool, first).unwrap() else {
+            panic!("child should be a leaf");
+        };
+        assert_eq!(next, cells[0].1);
+        for n in 0..5 {
+            assert_eq!(tree.get(&mut pool, &[n]).unwrap(), Some(value(n)));
+        }
+    }
+
+    #[test]
+    fn split_point_keeps_both_halves_within_a_page() {
+        let mut seed = 0x2545_f491_4f6c_dd1du64;
+        for _ in 0..2000 {
+            let mut lens = Vec::new();
+            let mut total = 0;
+            // A node that fit, plus the one cell that overflowed it.
+            while total <= BODY_MAX {
+                seed ^= seed << 13;
+                seed ^= seed >> 7;
+                seed ^= seed << 17;
+                let len = 4 + (seed % (MAX_CELL_LEN as u64 - 3)) as usize;
+                if total + len > BODY_MAX + MAX_CELL_LEN {
+                    continue;
+                }
+                lens.push(len);
+                total += len;
+            }
+            let at = split_point(&lens);
+            let left: usize = lens[..at].iter().sum();
+            assert!(at >= 1 && lens.len() - at >= 2, "{lens:?}");
+            assert!(left <= BODY_MAX && total - left <= BODY_MAX, "{lens:?}");
+        }
     }
 }
