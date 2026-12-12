@@ -99,6 +99,57 @@ impl Value {
     }
 }
 
+/// Why a value was rejected or could not be decoded.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum TypeError {
+    /// `NULL› was given for a column that does not allow it.
+    NullNotAllowed,
+    /// The value has a different type than the column.
+    Mismatch {
+        expected: ColumnType,
+        found: ColumnType,
+    },
+    /// The value is too long to store.
+    TooLarge,
+    /// Stored bytes do not form a value.
+    Decode(&'static str),
+}
+
+impl fmt::Display for TypeError {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match self {
+            TypeError::NullNotAllowed => f.write_str("NULL is not allowed here"),
+            TypeError::Mismatch { expected, found } => {
+                write!(f, "expected {expected} but found {found}")
+            }
+            TypeError::TooLarge => f.write_str("value is too large to store"),
+            TypeError::Decode(reason) => write!(f, "cannot decode value: {reason}"),
+        }
+    }
+}
+
+impl std::error::Error for TypeError {}
+
+impl Value {
+    /// Check a value against a column and return the value to store.
+    ///
+    /// An integer given to a `REAL› column is widened to a real. Every other
+    /// type difference is an error, and `NULL› is an error when `not_null› is
+    /// set.
+    pub fn into_column(self, column_type: ColumnType, not_null: bool) -> Result<Value, TypeError> {
+        match (self, column_type) {
+            (Value::Null, _) if not_null => Err(TypeError::NullNotAllowed),
+            (Value::Null, _) => Ok(Value::Null),
+            (Value::Integer(v), ColumnType::Real) => Ok(Value::Real(v as f64)),
+            (value, expected) => match value.column_type() {
+                Some(found) if found == expected => Ok(value),
+                Some(found) => Err(TypeError::Mismatch { expected, found }),
+                None => Ok(value),
+            },
+        }
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -165,5 +216,68 @@ mod tests {
             Some(ColumnType::Blob)
         );
         assert!(!Value::Integer(0).is_null());
+    }
+
+    #[test]
+    fn matching_types_pass_unchanged() {
+        let cases = [
+            (Value::Integer(i64::MIN), ColumnType::Integer),
+            (Value::Real(-0.5), ColumnType::Real),
+            (Value::Text(String::new()), ColumnType::Text),
+            (Value::Blob(Vec::new()), ColumnType::Blob),
+        ];
+        for (value, column_type) in cases {
+            assert_eq!(value.clone().into_column(column_type, true), Ok(value));
+        }
+    }
+
+    #[test]
+    fn null_follows_the_not_null_flag() {
+        assert_eq!(
+            Value::Null.into_column(ColumnType::Text, false),
+            Ok(Value::Null)
+        );
+        assert_eq!(
+            Value::Null.into_column(ColumnType::Text, true),
+            Err(TypeError::NullNotAllowed)
+        );
+    }
+
+    #[test]
+    fn integers_widen_to_real_but_nothing_else_converts() {
+        assert_eq!(
+            Value::Integer(3).into_column(ColumnType::Real, false),
+            Ok(Value::Real(3.0))
+        );
+        assert_eq!(
+            Value::Real(3.0).into_column(ColumnType::Integer, false),
+            Err(TypeError::Mismatch {
+                expected: ColumnType::Integer,
+                found: ColumnType::Real
+            })
+        );
+        assert_eq!(
+            Value::Text("1".to_string()).into_column(ColumnType::Integer, false),
+            Err(TypeError::Mismatch {
+                expected: ColumnType::Integer,
+                found: ColumnType::Text
+            })
+        );
+        assert_eq!(
+            Value::Blob(vec![1]).into_column(ColumnType::Text, false),
+            Err(TypeError::Mismatch {
+                expected: ColumnType::Text,
+                found: ColumnType::Blob
+            })
+        );
+    }
+
+    #[test]
+    fn type_errors_read_plainly() {
+        let error = TypeError::Mismatch {
+            expected: ColumnType::Integer,
+            found: ColumnType::Text,
+        };
+        assert_eq!(error.to_string(), "expected INTEGER but found TEXT");
     }
 }
