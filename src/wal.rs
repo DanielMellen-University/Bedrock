@@ -26,8 +26,9 @@
 //! and the two page images for page writes.
 
 use std::{
-    fs::File,
+    fs::{File, OpenOptions},
     io::{self, Read, Seek, SeekFrom, Write},
+    path::Path,
 };
 
 use crate::pager::PAGE_SIZE;
@@ -283,6 +284,217 @@ impl Record {
     }
 }
 
+const FRAME_HEADER_LEN: usize = 16;
+
+/// A record together with the LSN it was logged under.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct LogRecord {
+    pub lsn: Lsn,
+    pub record: Record,
+}
+
+fn encode_frame(lsn: Lsn, record: &Record) -> Vec<u8> {
+    let payload = record.encode();
+    let mut frame = Vec::with_capacity(FRAME_HEADER_LEN + payload.len());
+    frame.extend_from_slice(&[0; 4]);
+    frame.extend_from_slice(&(payload.len() as u32).to_le_bytes());
+    frame.extend_from_slice(&lsn.to_le_bytes());
+    frame.extend_from_slice(&payload);
+    let crc = crc32(&frame[4..]);
+    frame[..4].copy_from_slice(&crc.to_le_bytes());
+    frame
+}
+
+struct Scan {
+    records: Vec<LogRecord>,
+    /// Bytes of the scanned input that hold whole, valid frames.
+    valid_len: usize,
+}
+
+/// Decode frames until the input ends or a torn final frame is found.
+///
+/// A final frame that is cut short, or whose checksum fails and which ends
+/// exactly at the end of the input, is a write that never finished; scanning
+/// stops before it. A bad frame with more data after it cannot be explained
+/// by a torn write, so it is reported as corruption.
+fn scan(bytes: &[u8]) -> io::Result<Scan> {
+    let mut records = Vec::new();
+    let mut pos = 0;
+    while pos < bytes.len() {
+        let rest = &bytes[pos..];
+        if rest.len() < FRAME_HEADER_LEN {
+            break;
+        }
+        let stored = u32::from_le_bytes(rest[..4].try_into().expect("four bytes"));
+        let len = u32::from_le_bytes(rest[4..8].try_into().expect("four bytes")) as usize;
+        if len == 0 || len > PAGE_WRITE_LEN {
+            if rest.iter().all(|&b| b == 0) {
+                break;
+            }
+            return Err(invalid_data("log record length is invalid"));
+        }
+        let total = FRAME_HEADER_LEN + len;
+        if rest.len() < total {
+            break;
+        }
+        if crc32(&rest[4..total]) != stored {
+            if rest.len() == total {
+                break;
+            }
+            return Err(invalid_data("log record checksum mismatch"));
+        }
+        let lsn = u64::from_le_bytes(rest[8..16].try_into().expect("eight bytes"));
+        if lsn != records.len() as u64 + 1 {
+            return Err(invalid_data("log sequence numbers are not consecutive"));
+        }
+        records.push(LogRecord {
+            lsn,
+            record: Record::decode(&rest[FRAME_HEADER_LEN..total])?,
+        });
+        pos += total;
+    }
+    Ok(Scan {
+        records,
+        valid_len: pos,
+    })
+}
+
+/// An append-only log of [`Record`]s.
+///
+/// `append` only writes; a record is durable once [`Wal::sync`] returns
+/// with a [`Wal::flushed_lsn`] at or above its LSN.
+pub struct Wal<L: LogIo = File> {
+    log: L,
+    end: u64,
+    last_lsn: Lsn,
+    flushed_lsn: Lsn,
+    discarded_tail_len: u64,
+}
+
+impl Wal {
+    /// Create a new log file, refusing to overwrite an existing path.
+    pub fn create(path: impl AsRef<Path>) -> io::Result<Self> {
+        let file = OpenOptions::new()
+            .read(true)
+            .write(true)
+            .create_new(true)
+            .open(path)?;
+        Self::create_in(file)
+    }
+
+    /// Open an existing log file, dropping a torn final record if there is one.
+    pub fn open(path: impl AsRef<Path>) -> io::Result<Self> {
+        let file = OpenOptions::new().read(true).write(true).open(path)?;
+        Self::open_in(file)
+    }
+}
+
+impl<L: LogIo> Wal<L> {
+    /// Start a log in empty storage by writing and syncing the header.
+    pub fn create_in(mut log: L) -> io::Result<Self> {
+        if log.size()? != 0 {
+            return Err(io::Error::new(
+                io::ErrorKind::AlreadyExists,
+                "log storage is not empty",
+            ));
+        }
+        log.write_at(0, &Header::current().encode())?;
+        log.sync()?;
+        Ok(Self {
+            log,
+            end: HEADER_LEN as u64,
+            last_lsn: 0,
+            flushed_lsn: 0,
+            discarded_tail_len: 0,
+        })
+    }
+
+    /// Validate the header and every record, then position for appending.
+    ///
+    /// A torn final record is cut off and synced so new records follow the
+    /// last whole one. Damage anywhere else fails with `InvalidData`.
+    pub fn open_in(mut log: L) -> io::Result<Self> {
+        let size = log.size()?;
+        if size < HEADER_LEN as u64 {
+            return Err(invalid_data("log is shorter than its header"));
+        }
+        let mut header = [0; HEADER_LEN];
+        log.read_at(0, &mut header)?;
+        Header::decode(&header)?;
+        let found = scan(&read_body(&mut log, size)?)?;
+        let end = HEADER_LEN as u64 + found.valid_len as u64;
+        let discarded_tail_len = size - end;
+        if discarded_tail_len > 0 {
+            log.set_len(end)?;
+        }
+        log.sync()?;
+        let last_lsn = found.records.len() as Lsn;
+        Ok(Self {
+            log,
+            end,
+            last_lsn,
+            flushed_lsn: last_lsn,
+            discarded_tail_len,
+        })
+    }
+
+    /// Append one record and return its LSN. The record is not yet durable.
+    pub fn append(&mut self, record: &Record) -> io::Result<Lsn> {
+        let lsn = self.last_lsn + 1;
+        let frame = encode_frame(lsn, record);
+        if let Err(error) = self.log.write_at(self.end, &frame) {
+            let _ = self.log.set_len(self.end);
+            return Err(error);
+        }
+        self.end += frame.len() as u64;
+        self.last_lsn = lsn;
+        Ok(lsn)
+    }
+
+    /// Make every appended record durable.
+    pub fn sync(&mut self) -> io::Result<()> {
+        self.log.sync()?;
+        self.flushed_lsn = self.last_lsn;
+        Ok(())
+    }
+
+    /// LSN of the newest appended record, or zero for an empty log.
+    pub fn last_lsn(&self) -> Lsn {
+        self.last_lsn
+    }
+
+    /// Highest LSN known to be durable, or zero.
+    pub fn flushed_lsn(&self) -> Lsn {
+        self.flushed_lsn
+    }
+
+    /// Bytes of torn final record removed by the `open` that created this value.
+    pub fn discarded_tail_len(&self) -> u64 {
+        self.discarded_tail_len
+    }
+
+    /// Read every record from the start of the log, checking each checksum.
+    pub fn read_all(&mut self) -> io::Result<Vec<LogRecord>> {
+        let body = read_body(&mut self.log, self.end)?;
+        let found = scan(&body)?;
+        if found.valid_len != body.len() {
+            return Err(invalid_data("log changed since it was opened"));
+        }
+        Ok(found.records)
+    }
+
+    /// Give back the underlying storage.
+    pub fn into_inner(self) -> L {
+        self.log
+    }
+}
+
+fn read_body<L: LogIo>(log: &mut L, size: u64) -> io::Result<Vec<u8>> {
+    let mut body = vec![0; (size - HEADER_LEN as u64) as usize];
+    log.read_at(HEADER_LEN as u64, &mut body)?;
+    Ok(body)
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -471,5 +683,107 @@ mod tests {
             after: sample_page(1),
         };
         assert_eq!(write.tx_id(), 4);
+    }
+
+    fn commit_batch(wal: &mut Wal, tx_id: u64, seed: u8) -> Vec<LogRecord> {
+        let records = [
+            Record::Begin { tx_id },
+            Record::PageWrite {
+                tx_id,
+                page_number: u64::from(seed),
+                before: sample_page(seed),
+                after: sample_page(seed.wrapping_add(1)),
+            },
+            Record::Commit { tx_id },
+        ];
+        records
+            .into_iter()
+            .map(|record| LogRecord {
+                lsn: wal.append(&record).unwrap(),
+                record,
+            })
+            .collect()
+    }
+
+    #[test]
+    fn new_log_holds_only_its_header_and_reopens_empty() {
+        let temp = TempDir::new();
+        let path = temp.log();
+        let mut wal = Wal::create(&path).unwrap();
+        assert_eq!((wal.last_lsn(), wal.flushed_lsn()), (0, 0));
+        assert!(wal.read_all().unwrap().is_empty());
+        drop(wal);
+        assert_eq!(fs::read(&path).unwrap(), Header::current().encode());
+        let mut reopened = Wal::open(&path).unwrap();
+        assert!(reopened.read_all().unwrap().is_empty());
+        assert_eq!(reopened.discarded_tail_len(), 0);
+        assert_eq!(
+            Wal::create(&path).err().unwrap().kind(),
+            io::ErrorKind::AlreadyExists
+        );
+    }
+
+    #[test]
+    fn open_does_not_create_a_missing_file() {
+        let temp = TempDir::new();
+        assert_eq!(
+            Wal::open(temp.log()).err().unwrap().kind(),
+            io::ErrorKind::NotFound
+        );
+        assert!(!temp.log().exists());
+    }
+
+    #[test]
+    fn records_keep_exact_bytes_and_lsns_across_reopen() {
+        let temp = TempDir::new();
+        let path = temp.log();
+        let mut expected = Vec::new();
+        {
+            let mut wal = Wal::create(&path).unwrap();
+            expected.extend(commit_batch(&mut wal, 1, 10));
+            expected.extend(commit_batch(&mut wal, 2, 40));
+            wal.sync().unwrap();
+        }
+        let lsns: Vec<Lsn> = expected.iter().map(|r| r.lsn).collect();
+        assert_eq!(lsns, [1, 2, 3, 4, 5, 6]);
+        let mut wal = Wal::open(&path).unwrap();
+        assert_eq!(wal.read_all().unwrap(), expected);
+        assert_eq!((wal.last_lsn(), wal.flushed_lsn()), (6, 6));
+        assert_eq!(wal.append(&Record::Abort { tx_id: 3 }).unwrap(), 7);
+        assert_eq!(wal.read_all().unwrap().len(), 7);
+    }
+
+    #[test]
+    fn flushed_lsn_only_moves_on_sync() {
+        let temp = TempDir::new();
+        let mut wal = Wal::create(temp.log()).unwrap();
+        wal.append(&Record::Begin { tx_id: 1 }).unwrap();
+        wal.append(&Record::Abort { tx_id: 1 }).unwrap();
+        assert_eq!((wal.last_lsn(), wal.flushed_lsn()), (2, 0));
+        wal.sync().unwrap();
+        assert_eq!((wal.last_lsn(), wal.flushed_lsn()), (2, 2));
+    }
+
+    #[test]
+    fn open_rejects_a_missing_or_damaged_header() {
+        let temp = TempDir::new();
+        let path = temp.log();
+        drop(Wal::create(&path).unwrap());
+        let valid = fs::read(&path).unwrap();
+        for field in [0, 8, 12, 28] {
+            let mut invalid = valid.clone();
+            invalid[field] ^= 0x80;
+            fs::write(&path, &invalid).unwrap();
+            assert_eq!(
+                Wal::open(&path).err().unwrap().kind(),
+                io::ErrorKind::InvalidData
+            );
+            assert_eq!(fs::read(&path).unwrap(), invalid);
+        }
+        fs::write(&path, &valid[..HEADER_LEN - 1]).unwrap();
+        assert_eq!(
+            Wal::open(&path).err().unwrap().kind(),
+            io::ErrorKind::InvalidData
+        );
     }
 }
