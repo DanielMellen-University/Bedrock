@@ -109,6 +109,85 @@ impl Expr {
             name: name.to_string(),
         }
     }
+
+    /// The direct sub-expressions, in source order.
+    pub fn children(&self) -> Vec<&Expr> {
+        match self {
+            Expr::Literal(_) | Expr::Column { .. } | Expr::Placeholder => Vec::new(),
+            Expr::Function { args, .. } => args.iter().collect(),
+            Expr::Unary { expr, .. } | Expr::IsNull { expr, .. } => vec![expr],
+            Expr::Binary { left, right, .. } => vec![left, right],
+            Expr::InList { expr, values, .. } => {
+                std::iter::once(&**expr).chain(values.iter()).collect()
+            }
+            Expr::Between {
+                expr, low, high, ..
+            } => vec![expr, low, high],
+            Expr::Like { expr, pattern, .. } => vec![expr, pattern],
+        }
+    }
+
+    /// A copy of this expression with each direct sub-expression replaced by
+    /// `f` of it. The first error stops the walk.
+    pub fn map_children<E>(&self, f: &mut impl FnMut(&Expr) -> Result<Expr, E>) -> Result<Expr, E> {
+        let mut boxed = |expr: &Expr| f(expr).map(Box::new);
+        Ok(match self {
+            Expr::Literal(_) | Expr::Column { .. } | Expr::Placeholder => self.clone(),
+            Expr::Function {
+                name,
+                args,
+                distinct,
+                star,
+            } => Expr::Function {
+                name: name.clone(),
+                args: args.iter().map(&mut *f).collect::<Result<_, E>>()?,
+                distinct: *distinct,
+                star: *star,
+            },
+            Expr::Unary { op, expr } => Expr::Unary {
+                op: *op,
+                expr: boxed(expr)?,
+            },
+            Expr::Binary { op, left, right } => Expr::Binary {
+                op: *op,
+                left: boxed(left)?,
+                right: boxed(right)?,
+            },
+            Expr::IsNull { expr, negated } => Expr::IsNull {
+                expr: boxed(expr)?,
+                negated: *negated,
+            },
+            Expr::InList {
+                expr,
+                values,
+                negated,
+            } => Expr::InList {
+                expr: boxed(expr)?,
+                values: values.iter().map(&mut *f).collect::<Result<_, E>>()?,
+                negated: *negated,
+            },
+            Expr::Between {
+                expr,
+                low,
+                high,
+                negated,
+            } => Expr::Between {
+                expr: boxed(expr)?,
+                low: boxed(low)?,
+                high: boxed(high)?,
+                negated: *negated,
+            },
+            Expr::Like {
+                expr,
+                pattern,
+                negated,
+            } => Expr::Like {
+                expr: boxed(expr)?,
+                pattern: boxed(pattern)?,
+                negated: *negated,
+            },
+        })
+    }
 }
 
 /// One column in a `CREATE TABLE` statement.
@@ -280,5 +359,60 @@ mod tests {
             alias: Some("u".to_string()),
         };
         assert_eq!(aliased.effective_name(), "u");
+    }
+
+    fn expr(sql: &str) -> Expr {
+        match crate::parser::parse_statement(&format!("SELECT {sql}")).unwrap() {
+            Statement::Select(select) => match select.items.into_iter().next().unwrap() {
+                SelectItem::Expr { expr, .. } => expr,
+                other => panic!("expected an expression, got {other:?}"),
+            },
+            other => panic!("expected a SELECT, got {other:?}"),
+        }
+    }
+
+    #[test]
+    fn children_lists_direct_sub_expressions_in_order() {
+        assert!(expr("1").children().is_empty());
+        assert!(expr("a").children().is_empty());
+        assert_eq!(expr("a + 1").children(), [&expr("a"), &expr("1")]);
+        assert_eq!(expr("f(a, b)").children(), [&expr("a"), &expr("b")]);
+        assert_eq!(expr("count(*)").children().len(), 0);
+        assert_eq!(expr("a IN (1, 2, 3)").children().len(), 4);
+        assert_eq!(expr("a BETWEEN 1 AND 2").children().len(), 3);
+        assert_eq!(expr("a LIKE 'x%'").children().len(), 2);
+        assert_eq!(expr("NOT a").children(), [&expr("a")]);
+        assert_eq!(expr("a IS NULL").children(), [&expr("a")]);
+    }
+
+    #[test]
+    fn map_children_rebuilds_each_shape() {
+        let mut to_zero = |_: &Expr| Ok::<_, ()>(Expr::Literal(Literal::Integer(0)));
+        for (sql, expected) in [
+            ("a + b", "0 + 0"),
+            ("-a", "-0"),
+            ("f(a, b)", "f(0, 0)"),
+            ("a IN (b, c)", "0 IN (0, 0)"),
+            ("a NOT BETWEEN b AND c", "0 NOT BETWEEN 0 AND 0"),
+            ("a NOT LIKE b", "0 NOT LIKE 0"),
+            ("a IS NOT NULL", "0 IS NOT NULL"),
+        ] {
+            assert_eq!(
+                expr(sql).map_children(&mut to_zero).unwrap(),
+                expr(expected)
+            );
+        }
+        assert_eq!(expr("a").map_children(&mut to_zero).unwrap(), expr("a"));
+    }
+
+    #[test]
+    fn map_children_stops_at_the_first_error() {
+        let mut calls = 0;
+        let result = expr("a + b").map_children(&mut |_: &Expr| {
+            calls += 1;
+            Err::<Expr, _>("stop")
+        });
+        assert_eq!(result, Err("stop"));
+        assert_eq!(calls, 1);
     }
 }
