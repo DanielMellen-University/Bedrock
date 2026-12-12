@@ -1,11 +1,29 @@
 //! The catalog: table and index definitions kept inside the database file.
+//!
+//! The catalog lives in a chain of pages that starts at page 0, so it is always
+//! found without a pointer. Each page has a 24 byte header, all little-endian:
+//! the bytes `BCAT›, a `u32› format version, the `u64› number of the next page
+//! in the chain (0 ends the chain, since page 0 is never a later link), a `u32›
+//! payload length and a CRC-32 of the header up to the checksum plus the
+//! payload. The payloads of all pages joined together are the catalog bytes
+//! written by [`Catalog::to_bytes›]. When the catalog grows it takes more
+//! pages from the end of the file. When it shrinks the extra pages stay in the
+//! chain with empty payloads, so no page is lost.
+//!
+//! Names are matched without regard to ASCII case, and the spelling used when
+//! the table or column was created is kept.
+//!
+//! Catalog changes are written straight to the pager and synced. They do not
+//! go through the write-ahead log yet.
 
 use std::{fmt, io};
 
 use crate::{
     ast::{CreateIndex, CreateTable, Expr, UnaryOp},
+    pager::{PAGE_SIZE, Pager},
     parser::ParseError,
     types::{ColumnType, Value},
+    wal::crc32,
 };
 
 /// Why a catalog operation failed.
@@ -291,6 +309,7 @@ fn build_table(stmt: &CreateTable) -> Result<TableSchema, CatalogError> {
 pub struct Catalog {
     tables: Vec<TableSchema>,
     indexes: Vec<IndexSchema>,
+    chain: Vec<u64>,
 }
 
 impl Catalog {
@@ -715,10 +734,125 @@ impl Catalog {
     }
 }
 
+const PAGE_MAGIC: &[u8; 4] = b"BCAT";
+const PAGE_VERSION: u32 = 1;
+const PAGE_HEADER_LEN: usize = 24;
+const PAYLOAD_MAX: usize = PAGE_SIZE - PAGE_HEADER_LEN;
+
+fn page_checksum(page: &[u8; PAGE_SIZE], payload_len: usize) -> u32 {
+    let mut covered = page[..20].to_vec();
+    covered.extend_from_slice(&page[PAGE_HEADER_LEN..PAGE_HEADER_LEN + payload_len]);
+    crc32(&covered)
+}
+
+fn build_page(next: u64, payload: &[u8]) -> [u8; PAGE_SIZE] {
+    let mut page = [0; PAGE_SIZE];
+    page[..4].copy_from_slice(PAGE_MAGIC);
+    page[4..8].copy_from_slice(&PAGE_VERSION.to_le_bytes());
+    page[8..16].copy_from_slice(&next.to_le_bytes());
+    page[16..20].copy_from_slice(&(payload.len() as u32).to_le_bytes());
+    page[PAGE_HEADER_LEN..PAGE_HEADER_LEN + payload.len()].copy_from_slice(payload);
+    let checksum = page_checksum(&page, payload.len());
+    page[20..24].copy_from_slice(&checksum.to_le_bytes());
+    page
+}
+
+/// Check a catalog page and return the next page number and the payload.
+fn parse_page(page: &[u8; PAGE_SIZE]) -> Result<(u64, &[u8]), CatalogError> {
+    if &page[..4] != PAGE_MAGIC {
+        return corrupt("page is not a catalog page");
+    }
+    if page[4..8] != PAGE_VERSION.to_le_bytes() {
+        return corrupt("unsupported catalog version");
+    }
+    let payload_len = u32::from_le_bytes([page[16], page[17], page[18], page[19]]) as usize;
+    if payload_len > PAYLOAD_MAX {
+        return corrupt("catalog page length is out of range");
+    }
+    let stored = u32::from_le_bytes([page[20], page[21], page[22], page[23]]);
+    if stored != page_checksum(page, payload_len) {
+        return corrupt("catalog page checksum does not match");
+    }
+    let mut next = [0; 8];
+    next.copy_from_slice(&page[8..16]);
+    Ok((
+        u64::from_le_bytes(next),
+        &page[PAGE_HEADER_LEN..PAGE_HEADER_LEN + payload_len],
+    ))
+}
+
+impl Catalog {
+    /// Read the catalog from a database file. A file with no pages yet has an
+    /// empty catalog. Page 0 of any other file must be a catalog page.
+    pub fn open(pager: &mut Pager) -> Result<Catalog, CatalogError> {
+        if pager.page_count() == 0 {
+            return Ok(Catalog::new());
+        }
+        let mut bytes = Vec::new();
+        let mut chain: Vec<u64> = Vec::new();
+        let mut page = [0; PAGE_SIZE];
+        let mut number = 0;
+        loop {
+            if number >= pager.page_count() {
+                return corrupt("catalog chain leaves the file");
+            }
+            if chain.contains(&number) {
+                return corrupt("catalog chain loops");
+            }
+            pager.read_page(number, &mut page)?;
+            let (next, payload) = parse_page(&page)?;
+            bytes.extend_from_slice(payload);
+            chain.push(number);
+            if next == 0 {
+                break;
+            }
+            number = next;
+        }
+        let mut catalog = Catalog::from_bytes(&bytes)?;
+        catalog.chain = chain;
+        Ok(catalog)
+    }
+
+    /// Write the catalog to the file and sync it.
+    ///
+    /// Pages already in the chain are reused. More are appended when the
+    /// catalog no longer fits. The tail of the chain is written first, so the
+    /// head page never points at a page that was not written.
+    pub fn save(&mut self, pager: &mut Pager) -> Result<(), CatalogError> {
+        let bytes = self.to_bytes()?;
+        let chunks: Vec<&[u8]> = bytes.chunks(PAYLOAD_MAX).collect();
+        if self.chain.is_empty() && pager.page_count() > 0 {
+            return corrupt("page 0 belongs to something other than the catalog");
+        }
+        let mut pages = self.chain.clone();
+        while pages.len() < chunks.len() {
+            pages.push(pager.append_page(&[0; PAGE_SIZE])?);
+        }
+        for (i, &number) in pages.iter().enumerate().rev() {
+            let next = pages.get(i + 1).copied().unwrap_or(0);
+            let payload = chunks.get(i).copied().unwrap_or(&[]);
+            pager.write_page(number, &build_page(next, payload))?;
+        }
+        pager.sync()?;
+        self.chain = pages;
+        Ok(())
+    }
+
+    /// The pages the catalog occupies, in chain order.
+    pub fn pages(&self) -> &[u64] {
+        &self.chain
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
     use crate::{ast::Statement, parser::parse_statement};
+    use std::{
+        fs,
+        path::PathBuf,
+        sync::atomic::{AtomicUsize, Ordering},
+    };
 
     fn create_table(sql: &str) -> CreateTable {
         match parse_statement(sql).unwrap() {
@@ -731,6 +865,29 @@ mod tests {
         match parse_statement(sql).unwrap() {
             Statement::CreateIndex(stmt) => stmt,
             other => panic!("not a CREATE INDEX: {other:?}"),
+        }
+    }
+
+    struct TempDir(PathBuf);
+
+    impl TempDir {
+        fn new() -> Self {
+            static NEXT: AtomicUsize = AtomicUsize::new(0);
+            let id = NEXT.fetch_add(1, Ordering::Relaxed);
+            let path =
+                std::env::temp_dir().join(format!("bedrock-catalog-{}-{id}", std::process::id()));
+            fs::create_dir(&path).unwrap();
+            Self(path)
+        }
+
+        fn db(&self) -> PathBuf {
+            self.0.join("test.db")
+        }
+    }
+
+    impl Drop for TempDir {
+        fn drop(&mut self) {
+            let _ = fs::remove_dir_all(&self.0);
         }
     }
 
@@ -1104,5 +1261,77 @@ mod tests {
                 Err(CatalogError::Corrupt(_))
             ));
         }
+    }
+
+    #[test]
+    fn a_new_file_has_an_empty_catalog() {
+        let dir = TempDir::new();
+        let mut pager = Pager::create(dir.db()).unwrap();
+        let catalog = Catalog::open(&mut pager).unwrap();
+        assert!(catalog.tables().is_empty());
+        assert!(catalog.pages().is_empty());
+        assert_eq!(pager.page_count(), 0);
+    }
+
+    #[test]
+    fn the_first_save_takes_page_zero_and_reopens() {
+        let dir = TempDir::new();
+        let mut pager = Pager::create(dir.db()).unwrap();
+        let mut catalog = catalog_with_users();
+        catalog.save(&mut pager).unwrap();
+        assert_eq!(catalog.pages(), &[0]);
+        drop(pager);
+        let mut pager = Pager::open(dir.db()).unwrap();
+        let back = Catalog::open(&mut pager).unwrap();
+        assert_eq!(back.tables(), catalog.tables());
+        assert_eq!(back.pages(), &[0]);
+    }
+
+    #[test]
+    fn a_big_catalog_spans_pages_and_shrinking_keeps_them_linked() {
+        let dir = TempDir::new();
+        let mut pager = Pager::create(dir.db()).unwrap();
+        let mut catalog = Catalog::new();
+        for i in 0..150 {
+            let sql = format!(
+                "CREATE TABLE table_number_{i} (id INTEGER PRIMARY KEY, name TEXT, note TEXT)"
+            );
+            catalog.add_table(&create_table(&sql)).unwrap();
+        }
+        catalog.save(&mut pager).unwrap();
+        let pages = catalog.pages().to_vec();
+        assert!(pages.len() > 1);
+        assert_eq!(pager.page_count(), pages.len() as u64);
+        let back = Catalog::open(&mut pager).unwrap();
+        assert_eq!(back.tables(), catalog.tables());
+        assert_eq!(back.pages(), pages);
+
+        for i in 10..150 {
+            catalog
+                .remove_table(&format!("table_number_{i}"), false)
+                .unwrap();
+        }
+        catalog.save(&mut pager).unwrap();
+        assert_eq!(catalog.pages(), pages);
+        assert_eq!(pager.page_count(), pages.len() as u64);
+        let back = Catalog::open(&mut pager).unwrap();
+        assert_eq!(back.tables().len(), 10);
+        assert_eq!(back.pages(), pages);
+    }
+
+    #[test]
+    fn other_data_in_page_zero_is_not_a_catalog() {
+        let dir = TempDir::new();
+        let mut pager = Pager::create(dir.db()).unwrap();
+        pager.append_page(&[0; PAGE_SIZE]).unwrap();
+        assert!(matches!(
+            Catalog::open(&mut pager),
+            Err(CatalogError::Corrupt(_))
+        ));
+        let mut catalog = Catalog::new();
+        assert!(matches!(
+            catalog.save(&mut pager),
+            Err(CatalogError::Corrupt(_))
+        ));
     }
 }
