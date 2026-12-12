@@ -126,3 +126,73 @@ fn flushed_write_of_an_unfinished_transaction_is_undone() {
     assert_eq!(report.committed_txs, 0);
     assert_eq!(report.pages_undone, 1);
 }
+
+#[test]
+fn aborted_transaction_is_undone() {
+    let temp = TempDir::new();
+    temp.create();
+    let mut wp = temp.open();
+    wp.begin(1).unwrap();
+    change(&mut wp, 1, 0, &blank(), &page(3), true);
+    change(&mut wp, 1, 1, &blank(), &page(4), true);
+    wp.abort(1).unwrap();
+    wp.sync_store().unwrap();
+    drop(wp);
+    assert_eq!(temp.page(0), page(3));
+
+    let report = temp.recover();
+    assert_eq!(temp.page(0), blank());
+    assert_eq!(temp.page(1), blank());
+    assert_eq!(report.aborted_txs, 1);
+    assert_eq!(report.uncommitted_txs, 0);
+    assert_eq!(report.pages_undone, 2);
+}
+
+/// Four transactions that overlap in time and share pages.
+///
+/// Transaction 1 commits. Transaction 2 is still running at the crash and has
+/// flushed two pages, one of which transaction 1 committed first. Transaction 3
+/// aborts, and transaction 4 commits over the page it touched.
+fn run_mixed_workload(temp: &TempDir) {
+    let mut wp = temp.open();
+    wp.begin(1).unwrap();
+    wp.begin(2).unwrap();
+    change(&mut wp, 1, 0, &blank(), &page(1), true);
+    change(&mut wp, 2, 3, &blank(), &page(3), true);
+    change(&mut wp, 1, 1, &blank(), &page(2), false);
+    wp.commit(1).unwrap();
+    change(&mut wp, 2, 1, &page(2), &page(4), true);
+    wp.begin(3).unwrap();
+    change(&mut wp, 3, 4, &blank(), &page(5), true);
+    wp.abort(3).unwrap();
+    wp.begin(4).unwrap();
+    change(&mut wp, 4, 4, &page(5), &page(6), false);
+    wp.commit(4).unwrap();
+    wp.sync_store().unwrap();
+}
+
+fn assert_mixed_outcome(temp: &TempDir) {
+    let expected = [page(1), page(2), blank(), blank(), page(6), blank()];
+    for (number, want) in expected.iter().enumerate() {
+        assert!(
+            *temp.page(number as u64) == **want,
+            "page {number} has the wrong contents"
+        );
+    }
+}
+
+#[test]
+fn mixed_transactions_leave_only_committed_data() {
+    let temp = TempDir::new();
+    temp.create();
+    run_mixed_workload(&temp);
+    assert_eq!(temp.page(3), page(3));
+    assert_eq!(temp.page(1), page(4));
+
+    let report = temp.recover();
+    assert_mixed_outcome(&temp);
+    assert_eq!(report.committed_txs, 2);
+    assert_eq!(report.uncommitted_txs, 1);
+    assert_eq!(report.aborted_txs, 1);
+    assert_eq!(report.next_tx_id, 5);
+}
