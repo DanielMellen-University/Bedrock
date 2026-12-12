@@ -25,8 +25,8 @@ a little-endian `u32` page size, and reserved zero bytes. Data page zero
 follows the header. `append_page` allocates a page, `read_page` and
 `write_page` address existing pages, and `sync` flushes the underlying file.
 
-Use a single pager per file for now. The pager itself does not cache or log. There is no locking or crash recovery yet. A failed write may leave
-partial data on disk. The pager does not execute SQL.
+Use a single pager per file for now. The pager itself does not cache or log. There is no locking yet. A failed write may leave
+partial data on disk, which the log and crash recovery repair. The pager does not execute SQL.
 
 ## Buffer pool
 
@@ -37,7 +37,7 @@ reached, with write-back first if it was dirty. `append_page` writes through
 without occupying a frame or evicting any cached data.
 
 Call `flush()` to write dirty pages and sync the file before closing; dropping
-the pool does not flush. The pool does not write to the log yet, and there is no crash recovery or concurrency yet.
+the pool does not flush. The pool does not write to the log yet, and there is no concurrency yet.
 Use only one pager or pool per file.
 
 ## Write-ahead log
@@ -69,8 +69,37 @@ Log file format, all integers little-endian:
 final record is a write that never finished, so it is dropped and the log is
 trimmed to the last whole record. Damage anywhere earlier is an error.
 
-Not done yet: nothing reads the log back to recover, the buffer pool does not
-route its writes through `WalPager`, and the log is never trimmed.
+Not done yet: the buffer pool does not route its writes through `WalPager`,
+and the log is never trimmed.
+
+## Crash recovery
+
+`bedrock::recovery::recover_files(db_path, wal_path)` brings a database back
+to a consistent state after the process died. It opens both files, which
+drops a torn final log record, and then makes three passes over the log:
+
+1. Analysis sorts every transaction into committed (it has a `Commit`
+   record), aborted (it has an `Abort` record) or in flight (neither).
+2. Redo copies the new page images of committed transactions into the
+   database file in log order, restoring commits that never reached the file.
+3. Undo copies the old page images of aborted and in flight transactions back
+   in reverse order, removing changes that reached the file without a commit.
+
+Afterwards the database file is synced and each in flight transaction gets an
+`Abort` record, so its id cannot be mistaken for a live one. The returned
+`RecoveryReport` counts the records read, the transactions of each kind and
+the pages redone and undone. `next_tx_id` is the first id that is safe to use
+for new transactions. Running recovery again gives the same pages.
+
+Recovery needs the log to be intact. A checksum failure anywhere but the final
+record, or records that do not fit together, return `InvalidData` before any
+page is changed. If an unfinished transaction wrote a page that a later
+committed transaction also wrote, the commit decides the page; the caller is
+expected to keep two transactions from changing one page at the same time.
+
+`tests/recovery.rs` includes a test that starts a child process, kills it at
+sixteen different points while it writes, and checks after each recovery that
+the database holds exactly the committed data.
 
 ## License
 
