@@ -11,6 +11,7 @@ pub mod eval;
 pub mod lexer;
 pub mod pager;
 pub mod parser;
+pub mod query;
 pub mod recovery;
 pub mod table;
 pub mod types;

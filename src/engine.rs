@@ -8,11 +8,12 @@
 use std::{collections::HashSet, fmt, io, path::Path};
 
 use crate::{
-    ast::{Insert, Statement},
+    ast::{Insert, Select, Statement},
     catalog::{Catalog, CatalogError, TableSchema},
     eval::{EvalError, Scope, eval},
     pager::Pager,
-    parser::{ParseError, parse_sql},
+    parser::{ParseError, parse_sql, parse_statement},
+    query::{self, Source},
     table::{self, Row, TableError},
     types::{TypeError, Value, encode_row},
 };
@@ -175,6 +176,16 @@ impl Database {
         Ok(results)
     }
 
+    /// Run a single `SELECT` and return its rows.
+    pub fn query(&mut self, sql: &str) -> Result<QueryResult, EngineError> {
+        match parse_statement(sql)? {
+            Statement::Select(select) => self.select(&select),
+            _ => Err(EngineError::Invalid(
+                "query needs a SELECT statement".into(),
+            )),
+        }
+    }
+
     /// Run one parsed statement.
     pub fn execute(&mut self, statement: &Statement) -> Result<ExecResult, EngineError> {
         match statement {
@@ -193,7 +204,7 @@ impl Database {
                 })
             }
             Statement::Insert(insert) => self.insert(insert),
-            Statement::Select(_) => Err(EngineError::Unsupported("SELECT".into())),
+            Statement::Select(select) => Ok(ExecResult::Rows(self.select(select)?)),
             Statement::Update(_) => Err(EngineError::Unsupported("UPDATE".into())),
             Statement::Delete(_) => Err(EngineError::Unsupported("DELETE".into())),
             Statement::CreateIndex(_) => Err(EngineError::Unsupported("CREATE INDEX".into())),
@@ -236,18 +247,18 @@ impl Database {
         } else {
             column_positions(&schema, &stmt.columns)?
         };
-        if stmt.select.is_some() {
-            return Err(EngineError::Unsupported("INSERT with SELECT".into()));
-        }
-        let given = stmt
-            .rows
-            .iter()
-            .map(|row| {
-                row.iter()
-                    .map(|expr| eval(expr, &Scope::empty(), &[]))
-                    .collect::<Result<Row, _>>()
-            })
-            .collect::<Result<Vec<_>, _>>()?;
+        let given = match &stmt.select {
+            Some(select) => self.select(select)?.rows,
+            None => stmt
+                .rows
+                .iter()
+                .map(|row| {
+                    row.iter()
+                        .map(|expr| eval(expr, &Scope::empty(), &[]))
+                        .collect::<Result<Row, _>>()
+                })
+                .collect::<Result<Vec<_>, _>>()?,
+        };
         let mut rows = Vec::with_capacity(given.len());
         for values in given {
             if values.len() != targets.len() {
@@ -378,6 +389,31 @@ fn check_unique<'a>(
         }
     }
     Ok(())
+}
+
+impl Database {
+    fn select(&mut self, select: &Select) -> Result<QueryResult, EngineError> {
+        query::check_supported(select)?;
+        let source = match &select.from {
+            None => Source::no_table(),
+            Some(from) => {
+                let schema = self.schema(&from.name)?;
+                Source {
+                    scope: scope_for(&schema, from.effective_name()),
+                    rows: self.rows(&schema)?,
+                }
+            }
+        };
+        query::run(select, source)
+    }
+}
+
+/// The columns of a table as an expression sees them, under `name`.
+fn scope_for(schema: &TableSchema, name: &str) -> Scope {
+    Scope::for_table(
+        name,
+        schema.columns.iter().map(|column| column.name.as_str()),
+    )
 }
 
 #[cfg(test)]
@@ -561,6 +597,80 @@ mod tests {
         assert!(matches!(
             db.execute_sql("INSERT INTO t VALUES (1, 2)"),
             Err(EngineError::Constraint(_))
+        ));
+    }
+
+    #[test]
+    fn select_filters_and_projects() {
+        let temp = TempDir::new();
+        let mut db = Database::create(temp.db()).unwrap();
+        run(
+            &mut db,
+            "CREATE TABLE t (id INTEGER, name TEXT, age INTEGER)",
+        );
+        run(
+            &mut db,
+            "INSERT INTO t VALUES (1, 'ada', 36), (2, 'bob', NULL), (3, 'cy', 20)",
+        );
+        let result = db
+            .query("SELECT name, age + 1 AS next, id * 2 FROM t WHERE age > 25 OR id = 2")
+            .unwrap();
+        assert_eq!(result.columns, vec!["name", "next", "id * 2"]);
+        assert_eq!(
+            result.rows,
+            vec![
+                vec![
+                    Value::Text("ada".into()),
+                    Value::Integer(37),
+                    Value::Integer(2)
+                ],
+                vec![Value::Text("bob".into()), Value::Null, Value::Integer(4)],
+            ]
+        );
+        let all = db
+            .query("SELECT * FROM t AS p WHERE p.age IS NULL")
+            .unwrap();
+        assert_eq!(all.columns, vec!["id", "name", "age"]);
+        assert_eq!(all.rows.len(), 1);
+        assert_eq!(
+            db.query("SELECT 1 + 2").unwrap().rows,
+            vec![vec![Value::Integer(3)]]
+        );
+        run(&mut db, "CREATE TABLE copy (id INTEGER, name TEXT)");
+        assert_eq!(
+            run(
+                &mut db,
+                "INSERT INTO copy SELECT id, name FROM t WHERE id < 3"
+            ),
+            ExecResult::Inserted(2)
+        );
+    }
+
+    #[test]
+    fn select_reports_bad_columns_and_unsupported_clauses() {
+        let temp = TempDir::new();
+        let mut db = Database::create(temp.db()).unwrap();
+        run(&mut db, "CREATE TABLE t (id INTEGER)");
+        assert!(matches!(
+            db.query("SELECT nope FROM t"),
+            Err(EngineError::Eval(EvalError::NoSuchColumn(_)))
+        ));
+        assert!(matches!(
+            db.query("SELECT id FROM t WHERE nope = 1"),
+            Err(EngineError::Eval(EvalError::NoSuchColumn(_)))
+        ));
+        for sql in [
+            "SELECT id FROM t ORDER BY id",
+            "SELECT id FROM t LIMIT 1",
+            "SELECT count(*) FROM t",
+            "SELECT id FROM t GROUP BY id",
+            "SELECT * FROM t JOIN t AS u ON t.id = u.id",
+        ] {
+            assert!(db.query(sql).is_err(), "{sql}");
+        }
+        assert!(matches!(
+            db.query("SELECT * FROM missing"),
+            Err(EngineError::Catalog(CatalogError::NoSuchTable(_)))
         ));
     }
 }
