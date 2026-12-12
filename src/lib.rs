@@ -1,7 +1,8 @@
 //! Bedrock is an embedded relational database engine written in Rust.
 //!
-//! The crate is a skeleton for now. See `DESIGN.md`, `ROADMAP.md` and
-//! `BACKLOG.md` for the plan.
+//! Open a file with [`engine::Database`] and run SQL with
+//! [`engine::Database::execute_sql`]. The `bedrock` binary is a shell on top of
+//! it. See `DESIGN.md`, `ROADMAP.md` and `BACKLOG.md` for the plan.
 
 pub mod ast;
 pub mod buffer_pool;
