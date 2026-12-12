@@ -1,0 +1,162 @@
+use std::{
+    fs,
+    io::Write,
+    path::{Path, PathBuf},
+    process::{Command, Output, Stdio},
+    sync::atomic::{AtomicUsize, Ordering},
+};
+
+struct TempDir(PathBuf);
+
+impl TempDir {
+    fn new() -> Self {
+        static NEXT: AtomicUsize = AtomicUsize::new(0);
+        let id = NEXT.fetch_add(1, Ordering::Relaxed);
+        let path =
+            std::env::temp_dir().join(format!("bedrock-shell-test-{}-{id}", std::process::id()));
+        let _ = fs::remove_dir_all(&path);
+        fs::create_dir(&path).unwrap();
+        Self(path)
+    }
+
+    fn db(&self) -> PathBuf {
+        self.0.join("shop.db")
+    }
+}
+
+impl Drop for TempDir {
+    fn drop(&mut self) {
+        let _ = fs::remove_dir_all(&self.0);
+    }
+}
+
+/// Run the shell binary with `args` and `script` on standard input.
+fn bedrock(args: &[&Path], script: &str) -> Output {
+    let mut child = Command::new(env!("CARGO_BIN_EXE_bedrock"))
+        .args(args)
+        .stdin(Stdio::piped())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .spawn()
+        .unwrap();
+    // The shell may exit before reading everything, such as on a bad file.
+    let _ = child.stdin.take().unwrap().write_all(script.as_bytes());
+    child.wait_with_output().unwrap()
+}
+
+fn stdout(output: &Output) -> &str {
+    std::str::from_utf8(&output.stdout).unwrap()
+}
+
+fn stderr(output: &Output) -> &str {
+    std::str::from_utf8(&output.stderr).unwrap()
+}
+
+const SCRIPT: &str = "\
+-- A small shop inventory.
+CREATE TABLE items (
+    id INTEGER PRIMARY KEY,
+    name TEXT NOT NULL,
+    price REAL,
+    stock INTEGER
+);
+INSERT INTO items VALUES (1, 'lamp', 24.5, 10);
+INSERT INTO items VALUES (2, 'desk', 180, 2), (3, 'chair', 75, 0), (4, 'rug', NULL, 5);
+SELECT id, name, price FROM items WHERE price > 50 OR price IS NULL;
+UPDATE items SET stock = stock + 10, price = price * 2 WHERE stock < 3;
+DELETE FROM items WHERE name = 'rug';
+SELECT * FROM items;
+";
+
+const EXPECTED: &str = "\
+Created table items
+Inserted 1 row
+Inserted 3 rows
+id | name  | price
+---+-------+------
+2  | desk  | 180.0
+3  | chair | 75.0
+4  | rug   | NULL
+(3 rows)
+Updated 2 rows
+Deleted 1 row
+id | name  | price | stock
+---+-------+-------+------
+1  | lamp  | 24.5  | 10
+2  | desk  | 360.0 | 12
+3  | chair | 150.0 | 10
+(3 rows)
+";
+
+#[test]
+fn scripted_session_prints_expected_rows_and_persists() {
+    let temp = TempDir::new();
+    let db = temp.db();
+    let first = bedrock(&[&db], SCRIPT);
+    assert!(first.status.success(), "stderr: {}", stderr(&first));
+    assert_eq!(stdout(&first), EXPECTED);
+    assert_eq!(stderr(&first), "");
+
+    let second = bedrock(
+        &[&db],
+        "SELECT name, stock FROM items WHERE stock >= 10 AND NOT name = 'desk';\n.quit\n",
+    );
+    assert!(second.status.success(), "stderr: {}", stderr(&second));
+    assert_eq!(
+        stdout(&second),
+        "name  | stock\n------+------\nlamp  | 10\nchair | 10\n(2 rows)\n"
+    );
+}
+
+#[test]
+fn a_bad_statement_is_reported_and_later_statements_still_run() {
+    let temp = TempDir::new();
+    let output = bedrock(
+        &[&temp.db()],
+        "CREATE TABLE t (id INTEGER PRIMARY KEY);\n\
+         INSERT INTO t VALUES (1);\n\
+         INSERT INTO t VALUES (1);\n\
+         SELECT nope FROM t;\n\
+         SELECT id FROM t WHERE id = 1;\n",
+    );
+    assert_eq!(output.status.code(), Some(1));
+    assert_eq!(
+        stdout(&output),
+        "Created table t\nInserted 1 row\nid\n--\n1\n(1 row)\n"
+    );
+    let errors: Vec<&str> = stderr(&output).lines().collect();
+    assert_eq!(errors.len(), 2);
+    assert!(
+        errors[0].starts_with("Error: constraint failed"),
+        "{}",
+        errors[0]
+    );
+    assert_eq!(errors[1], "Error: no such column: nope");
+}
+
+#[test]
+fn bad_arguments_print_usage() {
+    for args in [vec![], vec!["a.db", "b.db"], vec!["--db"]] {
+        let output = Command::new(env!("CARGO_BIN_EXE_bedrock"))
+            .args(&args)
+            .output()
+            .unwrap();
+        assert_eq!(output.status.code(), Some(2), "{args:?}");
+        assert!(stderr(&output).starts_with("usage: bedrock"));
+    }
+    let help = Command::new(env!("CARGO_BIN_EXE_bedrock"))
+        .arg("--help")
+        .output()
+        .unwrap();
+    assert!(help.status.success());
+    assert!(stdout(&help).starts_with("usage: bedrock"));
+}
+
+#[test]
+fn a_file_that_is_not_a_database_is_refused() {
+    let temp = TempDir::new();
+    fs::write(temp.db(), b"not a database").unwrap();
+    let output = bedrock(&[&temp.db()], "SELECT 1;\n");
+    assert_eq!(output.status.code(), Some(1));
+    assert!(stderr(&output).starts_with("bedrock: cannot open"));
+}
