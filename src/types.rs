@@ -150,6 +150,136 @@ impl Value {
     }
 }
 
+const TAG_NULL: u8 = 0;
+
+impl ColumnType {
+    /// The byte that stands for this type in stored data. Zero is `NULL›.
+    pub(crate) fn tag(self) -> u8 {
+        match self {
+            ColumnType::Integer => 1,
+            ColumnType::Real => 2,
+            ColumnType::Text => 3,
+            ColumnType::Blob => 4,
+        }
+    }
+
+    pub(crate) fn from_tag(tag: u8) -> Option<ColumnType> {
+        match tag {
+            1 => Some(ColumnType::Integer),
+            2 => Some(ColumnType::Real),
+            3 => Some(ColumnType::Text),
+            4 => Some(ColumnType::Blob),
+            _ => None,
+        }
+    }
+}
+
+impl Value {
+    fn tag(&self) -> u8 {
+        self.column_type().map_or(TAG_NULL, ColumnType::tag)
+    }
+
+    /// Append the stored form of the value to `out›.
+    ///
+    /// One tag byte comes first. Integers and reals follow as 8 little-endian
+    /// bytes (reals as their IEEE 754 bit pattern), and text and blobs as a
+    /// little-endian `u32› length and then the bytes.
+    pub fn encode(&self, out: &mut Vec<u8>) -> Result<(), TypeError> {
+        match self {
+            Value::Null => {}
+            Value::Integer(v) => {
+                out.push(self.tag());
+                out.extend_from_slice(&v.to_le_bytes());
+                return Ok(());
+            }
+            Value::Real(v) => {
+                out.push(self.tag());
+                out.extend_from_slice(&v.to_bits().to_le_bytes());
+                return Ok(());
+            }
+            Value::Text(v) => return self.encode_bytes(v.as_bytes(), out),
+            Value::Blob(v) => return self.encode_bytes(v, out),
+        }
+        out.push(TAG_NULL);
+        Ok(())
+    }
+
+    fn encode_bytes(&self, bytes: &[u8], out: &mut Vec<u8>) -> Result<(), TypeError> {
+        let len = u32::try_from(bytes.len()).map_err(|_| TypeError::TooLarge)?;
+        out.push(self.tag());
+        out.extend_from_slice(&len.to_le_bytes());
+        out.extend_from_slice(bytes);
+        Ok(())
+    }
+
+    /// Read one value from the start of `buf›. Returns it with the number of
+    /// bytes it used.
+    pub fn decode(buf: &[u8]) -> Result<(Value, usize), TypeError> {
+        let (&tag, rest) = buf
+            .split_first()
+            .ok_or(TypeError::Decode("no bytes for a value"))?;
+        if tag == TAG_NULL {
+            return Ok((Value::Null, 1));
+        }
+        match ColumnType::from_tag(tag) {
+            Some(ColumnType::Integer) => Ok((Value::Integer(i64::from_le_bytes(fixed(rest)?)), 9)),
+            Some(ColumnType::Real) => Ok((
+                Value::Real(f64::from_bits(u64::from_le_bytes(fixed(rest)?))),
+                9,
+            )),
+            Some(kind) => {
+                let len = u32::from_le_bytes(fixed(rest)?) as usize;
+                let body = rest
+                    .get(4..)
+                    .and_then(|bytes| bytes.get(..len))
+                    .ok_or(TypeError::Decode("value ends early"))?;
+                let value = if kind == ColumnType::Text {
+                    let text = std::str::from_utf8(body)
+                        .map_err(|_| TypeError::Decode("text is not valid UTF-8"))?;
+                    Value::Text(text.to_string())
+                } else {
+                    Value::Blob(body.to_vec())
+                };
+                Ok((value, 5 + len))
+            }
+            None => Err(TypeError::Decode("unknown value tag")),
+        }
+    }
+}
+
+fn fixed<const N: usize>(buf: &[u8]) -> Result<[u8; N], TypeError> {
+    buf.get(..N)
+        .and_then(|bytes| bytes.try_into().ok())
+        .ok_or(TypeError::Decode("value ends early"))
+}
+
+/// Encode a row: a little-endian `u32› value count and then each value.
+pub fn encode_row(values: &[Value]) -> Result<Vec<u8>, TypeError> {
+    let count = u32::try_from(values.len()).map_err(|_| TypeError::TooLarge)?;
+    let mut out = count.to_le_bytes().to_vec();
+    for value in values {
+        value.encode(&mut out)?;
+    }
+    Ok(out)
+}
+
+/// Decode a row written by `encode_row›. Extra bytes after the last value are
+/// an error.
+pub fn decode_row(buf: &[u8]) -> Result<Vec<Value>, TypeError> {
+    let count = u32::from_le_bytes(fixed(buf)?);
+    let mut pos = 4;
+    let mut values = Vec::new();
+    for _ in 0..count {
+        let (value, used) = Value::decode(&buf[pos..])?;
+        values.push(value);
+        pos += used;
+    }
+    if pos != buf.len() {
+        return Err(TypeError::Decode("bytes left after the last value"));
+    }
+    Ok(values)
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -279,5 +409,109 @@ mod tests {
             found: ColumnType::Text,
         };
         assert_eq!(error.to_string(), "expected INTEGER but found TEXT");
+    }
+
+    fn round_trip(value: &Value) -> Value {
+        let mut bytes = Vec::new();
+        value.encode(&mut bytes).unwrap();
+        let (decoded, used) = Value::decode(&bytes).unwrap();
+        assert_eq!(used, bytes.len());
+        decoded
+    }
+
+    #[test]
+    fn every_type_round_trips() {
+        let values = [
+            Value::Null,
+            Value::Integer(0),
+            Value::Integer(-1),
+            Value::Integer(i64::MIN),
+            Value::Integer(i64::MAX),
+            Value::Real(0.0),
+            Value::Real(-2.5e300),
+            Value::Real(f64::INFINITY),
+            Value::Real(f64::NEG_INFINITY),
+            Value::Real(f64::MIN_POSITIVE / 2.0),
+            Value::Text(String::new()),
+            Value::Text("héllo, 世界".to_string()),
+            Value::Blob(Vec::new()),
+            Value::Blob((0..=255).collect()),
+        ];
+        for value in values {
+            assert_eq!(round_trip(&value), value);
+        }
+    }
+
+    #[test]
+    fn special_reals_keep_their_bits() {
+        let negative_zero = round_trip(&Value::Real(-0.0));
+        match negative_zero {
+            Value::Real(v) => assert_eq!(v.to_bits(), (-0.0f64).to_bits()),
+            other => panic!("unexpected {other:?}"),
+        }
+        match round_trip(&Value::Real(f64::NAN)) {
+            Value::Real(v) => assert!(v.is_nan()),
+            other => panic!("unexpected {other:?}"),
+        }
+    }
+
+    #[test]
+    fn decode_stops_after_one_value() {
+        let mut bytes = Vec::new();
+        Value::Integer(5).encode(&mut bytes).unwrap();
+        Value::Text("x".to_string()).encode(&mut bytes).unwrap();
+        let (first, used) = Value::decode(&bytes).unwrap();
+        assert_eq!(first, Value::Integer(5));
+        let (second, _) = Value::decode(&bytes[used..]).unwrap();
+        assert_eq!(second, Value::Text("x".to_string()));
+    }
+
+    #[test]
+    fn bad_bytes_are_errors_not_panics() {
+        assert!(Value::decode(&[]).is_err());
+        assert!(Value::decode(&[9]).is_err());
+        assert!(Value::decode(&[1, 0, 0]).is_err());
+        assert!(Value::decode(&[3, 5, 0, 0, 0, b'a']).is_err());
+        assert!(Value::decode(&[3, 255, 255, 255, 255]).is_err());
+        assert!(Value::decode(&[3, 2, 0, 0, 0, 0xff, 0xfe]).is_err());
+    }
+
+    #[test]
+    fn rows_round_trip() {
+        let row = vec![
+            Value::Integer(42),
+            Value::Null,
+            Value::Text("name".to_string()),
+            Value::Blob(vec![0, 1]),
+            Value::Real(2.25),
+        ];
+        let bytes = encode_row(&row).unwrap();
+        assert_eq!(decode_row(&bytes).unwrap(), row);
+        assert_eq!(decode_row(&encode_row(&[]).unwrap()).unwrap(), Vec::new());
+    }
+
+    #[test]
+    fn damaged_rows_are_errors() {
+        let bytes = encode_row(&[Value::Integer(1), Value::Integer(2)]).unwrap();
+        assert!(decode_row(&bytes[..bytes.len() - 1]).is_err());
+        let mut extra = bytes.clone();
+        extra.push(0);
+        assert!(decode_row(&extra).is_err());
+        assert!(decode_row(&[1, 0]).is_err());
+        assert!(decode_row(&[255, 255, 255, 255]).is_err());
+    }
+
+    #[test]
+    fn tags_round_trip_and_reject_unknown_bytes() {
+        for column_type in [
+            ColumnType::Integer,
+            ColumnType::Real,
+            ColumnType::Text,
+            ColumnType::Blob,
+        ] {
+            assert_eq!(ColumnType::from_tag(column_type.tag()), Some(column_type));
+        }
+        assert_eq!(ColumnType::from_tag(0), None);
+        assert_eq!(ColumnType::from_tag(5), None);
     }
 }
