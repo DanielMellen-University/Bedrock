@@ -24,8 +24,9 @@
 //! appended for each in flight transaction so its id is closed in the log.
 //! Running recovery again gives the same pages.
 
-use std::{collections::BTreeMap, io};
+use std::{collections::BTreeMap, io, path::Path};
 
+use crate::pager::Pager;
 use crate::wal::{LogIo, LogRecord, Lsn, PageStore, Record, Wal};
 
 fn invalid_data(message: &'static str) -> io::Error {
@@ -184,6 +185,9 @@ fn undo<S: PageStore>(
 ///
 /// The log must already be open, which drops a torn final record. Damage
 /// elsewhere in the log fails with `InvalidData` before any page changes.
+///
+/// Once the store is synced, each in flight transaction gets an `Abort`
+/// record, so a transaction id from before the crash is never open again.
 pub fn recover<S: PageStore, L: LogIo>(
     store: &mut S,
     wal: &mut Wal<L>,
@@ -192,16 +196,39 @@ pub fn recover<S: PageStore, L: LogIo>(
     let analysis = analyze(&records, store.page_count())?;
     let pages_redone = redo(store, &records, &analysis)?;
     let pages_undone = undo(store, &records, &analysis)?;
+    store.sync()?;
+    let in_flight: Vec<u64> = analysis
+        .outcomes
+        .iter()
+        .filter(|&(_, &outcome)| outcome == Outcome::InFlight)
+        .map(|(&tx_id, _)| tx_id)
+        .collect();
+    for &tx_id in &in_flight {
+        wal.append(&Record::Abort { tx_id })?;
+    }
+    if !in_flight.is_empty() {
+        wal.sync()?;
+    }
     Ok(RecoveryReport {
         records_scanned: records.len() as u64,
         committed_txs: analysis.count(Outcome::Committed),
-        uncommitted_txs: analysis.count(Outcome::InFlight),
+        uncommitted_txs: in_flight.len() as u64,
         aborted_txs: analysis.count(Outcome::Aborted),
         pages_redone,
         pages_undone,
         next_tx_id: analysis.next_tx_id,
         discarded_tail_len: wal.discarded_tail_len(),
     })
+}
+
+/// Open a database file and its log, then [`recover`] them.
+pub fn recover_files(
+    db_path: impl AsRef<Path>,
+    wal_path: impl AsRef<Path>,
+) -> io::Result<RecoveryReport> {
+    let mut pager = Pager::open(db_path)?;
+    let mut wal = Wal::open(wal_path)?;
+    recover(&mut pager, &mut wal)
 }
 
 #[cfg(test)]
