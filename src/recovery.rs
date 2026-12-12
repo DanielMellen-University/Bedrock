@@ -26,7 +26,7 @@
 
 use std::{collections::BTreeMap, io};
 
-use crate::wal::{LogIo, LogRecord, PageStore, Record, Wal};
+use crate::wal::{LogIo, LogRecord, Lsn, PageStore, Record, Wal};
 
 fn invalid_data(message: &'static str) -> io::Error {
     io::Error::new(io::ErrorKind::InvalidData, message)
@@ -62,6 +62,8 @@ enum Outcome {
 
 struct Analysis {
     outcomes: BTreeMap<u64, Outcome>,
+    /// LSN of the newest committed write to each page.
+    last_committed_write: BTreeMap<u64, Lsn>,
     next_tx_id: u64,
 }
 
@@ -99,12 +101,23 @@ fn analyze(records: &[LogRecord], page_count: u64) -> io::Result<Analysis> {
             _ => {}
         }
     }
+    let mut last_committed_write = BTreeMap::new();
+    for log in records {
+        if let Record::PageWrite {
+            tx_id, page_number, ..
+        } = &log.record
+            && outcomes[tx_id] == Outcome::Committed
+        {
+            last_committed_write.insert(*page_number, log.lsn);
+        }
+    }
     let next_tx_id = outcomes
         .keys()
         .next_back()
         .map_or(1, |id| id.saturating_add(1));
     Ok(Analysis {
         outcomes,
+        last_committed_write,
         next_tx_id,
     })
 }
@@ -132,6 +145,41 @@ fn redo<S: PageStore>(
     Ok(redone)
 }
 
+/// Copy the `before` image of each unfinished page write back, newest first.
+///
+/// A write is skipped when a committed transaction wrote the same page
+/// later, since that commit decides the page.
+fn undo<S: PageStore>(
+    store: &mut S,
+    records: &[LogRecord],
+    analysis: &Analysis,
+) -> io::Result<u64> {
+    let mut undone = 0;
+    for log in records.iter().rev() {
+        let Record::PageWrite {
+            tx_id,
+            page_number,
+            before,
+            ..
+        } = &log.record
+        else {
+            continue;
+        };
+        if analysis.outcomes[tx_id] == Outcome::Committed {
+            continue;
+        }
+        let superseded = analysis
+            .last_committed_write
+            .get(page_number)
+            .is_some_and(|&lsn| lsn > log.lsn);
+        if !superseded {
+            store.write_page(*page_number, before)?;
+            undone += 1;
+        }
+    }
+    Ok(undone)
+}
+
 /// Recover `store` from `wal` after a crash.
 ///
 /// The log must already be open, which drops a torn final record. Damage
@@ -143,13 +191,14 @@ pub fn recover<S: PageStore, L: LogIo>(
     let records = wal.read_all()?;
     let analysis = analyze(&records, store.page_count())?;
     let pages_redone = redo(store, &records, &analysis)?;
+    let pages_undone = undo(store, &records, &analysis)?;
     Ok(RecoveryReport {
         records_scanned: records.len() as u64,
         committed_txs: analysis.count(Outcome::Committed),
         uncommitted_txs: analysis.count(Outcome::InFlight),
         aborted_txs: analysis.count(Outcome::Aborted),
         pages_redone,
-        pages_undone: 0,
+        pages_undone,
         next_tx_id: analysis.next_tx_id,
         discarded_tail_len: wal.discarded_tail_len(),
     })
@@ -299,5 +348,83 @@ mod tests {
         );
         assert_eq!(redone, 2);
         assert_eq!(store.first_bytes(), [40, 0, 0, 0]);
+    }
+    fn run_undo(mut store: MemStore, records: Vec<Record>) -> (MemStore, u64) {
+        let records = log(records);
+        let analysis = analyze(&records, store.page_count()).unwrap();
+        let undone = undo(&mut store, &records, &analysis).unwrap();
+        (store, undone)
+    }
+
+    fn store_with(bytes: &[u8]) -> MemStore {
+        MemStore(bytes.iter().map(|&b| page(b)).collect())
+    }
+
+    #[test]
+    fn undo_restores_before_images_of_unfinished_and_aborted_writes() {
+        let (store, undone) = run_undo(
+            store_with(&[11, 22, 33]),
+            vec![
+                Record::Begin { tx_id: 1 },
+                Record::Begin { tx_id: 2 },
+                Record::Begin { tx_id: 3 },
+                write(1, 0, 1, 11),
+                write(2, 1, 2, 22),
+                write(3, 2, 3, 33),
+                Record::Commit { tx_id: 1 },
+                Record::Abort { tx_id: 2 },
+            ],
+        );
+        assert_eq!(undone, 2);
+        assert_eq!(store.first_bytes(), [11, 2, 3]);
+    }
+
+    #[test]
+    fn undo_walks_backwards_so_the_oldest_before_image_wins() {
+        let (store, undone) = run_undo(
+            store_with(&[0, 0]),
+            vec![
+                Record::Begin { tx_id: 1 },
+                write(1, 0, 5, 6),
+                write(1, 0, 6, 7),
+                write(1, 0, 7, 8),
+            ],
+        );
+        assert_eq!(undone, 3);
+        assert_eq!(store.first_bytes(), [5, 0]);
+    }
+
+    #[test]
+    fn undo_leaves_a_page_that_a_later_commit_rewrote() {
+        let (store, undone) = run_undo(
+            store_with(&[9, 9]),
+            vec![
+                Record::Begin { tx_id: 1 },
+                write(1, 0, 1, 2),
+                write(1, 1, 1, 2),
+                Record::Abort { tx_id: 1 },
+                Record::Begin { tx_id: 2 },
+                write(2, 0, 2, 9),
+                Record::Commit { tx_id: 2 },
+            ],
+        );
+        assert_eq!(undone, 1);
+        assert_eq!(store.first_bytes(), [9, 1]);
+    }
+
+    #[test]
+    fn undo_reaches_back_past_a_committed_write_it_followed() {
+        let (store, undone) = run_undo(
+            store_with(&[0]),
+            vec![
+                Record::Begin { tx_id: 1 },
+                write(1, 0, 1, 2),
+                Record::Commit { tx_id: 1 },
+                Record::Begin { tx_id: 2 },
+                write(2, 0, 2, 3),
+            ],
+        );
+        assert_eq!(undone, 1);
+        assert_eq!(store.first_bytes(), [2]);
     }
 }
