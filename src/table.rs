@@ -156,7 +156,7 @@ fn payload_len(rows: &[Vec<u8>]) -> usize {
 
 /// Read every page of a chain, checking that it stays inside the file and
 /// never loops.
-fn read_chain(pager: &mut Pager, root: u64) -> Result<Vec<(u64, RowPage)>, TableError> {
+fn read_chain(pager: &Pager, root: u64) -> Result<Vec<(u64, RowPage)>, TableError> {
     let mut pages = Vec::new();
     let mut seen = HashSet::new();
     let mut number = root;
@@ -211,7 +211,7 @@ pub fn create(pager: &mut Pager) -> Result<u64, TableError> {
 }
 
 /// Read every row of the table in storage order.
-pub fn scan(pager: &mut Pager, root: u64) -> Result<Vec<Row>, TableError> {
+pub fn scan(pager: &Pager, root: u64) -> Result<Vec<Row>, TableError> {
     let mut rows = Vec::new();
     for (_, page) in read_chain(pager, root)? {
         for bytes in page.rows {
@@ -279,7 +279,7 @@ pub fn rewrite(pager: &mut Pager, root: u64, rows: &[Row]) -> Result<(), TableEr
 }
 
 /// The page numbers of a table's chain, in order.
-pub fn pages(pager: &mut Pager, root: u64) -> Result<Vec<u64>, TableError> {
+pub fn pages(pager: &Pager, root: u64) -> Result<Vec<u64>, TableError> {
     Ok(read_chain(pager, root)?
         .into_iter()
         .map(|(number, _)| number)
@@ -340,9 +340,9 @@ mod tests {
             insert(&mut pager, root, &[vec![Value::Null, Value::Real(1.5)]]).unwrap();
             root
         };
-        let mut pager = Pager::open(temp.db()).unwrap();
+        let pager = Pager::open(temp.db()).unwrap();
         assert_eq!(
-            scan(&mut pager, root).unwrap(),
+            scan(&pager, root).unwrap(),
             vec![
                 row(1, "ada"),
                 row(2, "bob"),
@@ -360,8 +360,8 @@ mod tests {
         for chunk in rows.chunks(50) {
             insert(&mut pager, root, chunk).unwrap();
         }
-        assert!(pages(&mut pager, root).unwrap().len() > 3);
-        assert_eq!(scan(&mut pager, root).unwrap(), rows);
+        assert!(pages(&pager, root).unwrap().len() > 3);
+        assert_eq!(scan(&pager, root).unwrap(), rows);
     }
 
     #[test]
@@ -371,14 +371,14 @@ mod tests {
         let root = create(&mut pager).unwrap();
         let rows: Vec<Row> = (0..400).map(|i| row(i, "padding padding")).collect();
         insert(&mut pager, root, &rows).unwrap();
-        let before = pages(&mut pager, root).unwrap();
+        let before = pages(&pager, root).unwrap();
         rewrite(&mut pager, root, &[row(7, "kept")]).unwrap();
-        assert_eq!(scan(&mut pager, root).unwrap(), vec![row(7, "kept")]);
-        assert_eq!(pages(&mut pager, root).unwrap(), before);
+        assert_eq!(scan(&pager, root).unwrap(), vec![row(7, "kept")]);
+        assert_eq!(pages(&pager, root).unwrap(), before);
         rewrite(&mut pager, root, &rows).unwrap();
-        assert_eq!(scan(&mut pager, root).unwrap(), rows);
+        assert_eq!(scan(&pager, root).unwrap(), rows);
         rewrite(&mut pager, root, &[]).unwrap();
-        assert!(scan(&mut pager, root).unwrap().is_empty());
+        assert!(scan(&pager, root).unwrap().is_empty());
     }
 
     #[test]
@@ -393,7 +393,7 @@ mod tests {
         ));
         let fits = vec![Value::Blob(vec![1; MAX_ROW_LEN - 9])];
         insert(&mut pager, root, std::slice::from_ref(&fits)).unwrap();
-        assert_eq!(scan(&mut pager, root).unwrap(), vec![fits]);
+        assert_eq!(scan(&pager, root).unwrap(), vec![fits]);
     }
 
     #[test]
@@ -408,23 +408,14 @@ mod tests {
         let mut flipped = page;
         flipped[HEADER_LEN + 3] ^= 1;
         pager.write_page(root, &flipped).unwrap();
-        assert!(matches!(
-            scan(&mut pager, root),
-            Err(TableError::Corrupt(_))
-        ));
+        assert!(matches!(scan(&pager, root), Err(TableError::Corrupt(_))));
 
         pager.write_page(root, &build_page(root, &[])).unwrap();
-        assert!(matches!(
-            scan(&mut pager, root),
-            Err(TableError::Corrupt(_))
-        ));
+        assert!(matches!(scan(&pager, root), Err(TableError::Corrupt(_))));
 
         pager.write_page(root, &build_page(99, &[])).unwrap();
-        assert!(matches!(
-            scan(&mut pager, root),
-            Err(TableError::Corrupt(_))
-        ));
+        assert!(matches!(scan(&pager, root), Err(TableError::Corrupt(_))));
 
-        assert!(matches!(scan(&mut pager, 0), Err(TableError::Corrupt(_))));
+        assert!(matches!(scan(&pager, 0), Err(TableError::Corrupt(_))));
     }
 }

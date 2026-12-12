@@ -56,14 +56,14 @@ fn create_table_survives_a_reopen() {
     let dir = TempDir::new();
     {
         let mut pager = Pager::create(dir.db()).unwrap();
-        let mut catalog = Catalog::open(&mut pager).unwrap();
+        let mut catalog = Catalog::open(&pager).unwrap();
         let sql = "CREATE TABLE people (id INTEGER PRIMARY KEY, name TEXT NOT NULL, \
                    height REAL, photo BLOB, nickname TEXT)";
         assert!(catalog.create_table_from_sql(&mut pager, sql).unwrap());
     }
 
-    let mut pager = Pager::open(dir.db()).unwrap();
-    let catalog = Catalog::open(&mut pager).unwrap();
+    let pager = Pager::open(dir.db()).unwrap();
+    let catalog = Catalog::open(&pager).unwrap();
     assert_eq!(catalog.tables().len(), 1);
     let table = catalog.table("people").unwrap();
     let columns: Vec<_> = table.columns.iter().map(summary).collect();
@@ -85,7 +85,7 @@ fn several_tables_keep_their_order_and_survive_two_reopens() {
     let dir = TempDir::new();
     {
         let mut pager = Pager::create(dir.db()).unwrap();
-        let mut catalog = Catalog::open(&mut pager).unwrap();
+        let mut catalog = Catalog::open(&pager).unwrap();
         for sql in [
             "CREATE TABLE a (x INTEGER)",
             "CREATE TABLE b (y REAL, z BLOB NOT NULL)",
@@ -96,7 +96,7 @@ fn several_tables_keep_their_order_and_survive_two_reopens() {
     }
     for _ in 0..2 {
         let mut pager = Pager::open(dir.db()).unwrap();
-        let mut catalog = Catalog::open(&mut pager).unwrap();
+        let mut catalog = Catalog::open(&pager).unwrap();
         let names: Vec<_> = catalog.tables().iter().map(|t| t.name.as_str()).collect();
         assert_eq!(names, vec!["a", "b", "c"]);
         let c = catalog.table("c").unwrap();
@@ -115,14 +115,14 @@ fn defaults_and_root_pages_survive_a_reopen() {
     let dir = TempDir::new();
     {
         let mut pager = Pager::create(dir.db()).unwrap();
-        let mut catalog = Catalog::open(&mut pager).unwrap();
+        let mut catalog = Catalog::open(&pager).unwrap();
         let sql = "CREATE TABLE t (a INTEGER DEFAULT -9, b REAL DEFAULT 0.25, \
                    c TEXT DEFAULT '', d BLOB DEFAULT x'', e TEXT)";
         catalog.create_table_from_sql(&mut pager, sql).unwrap();
         catalog.set_table_root(&mut pager, "t", 12).unwrap();
     }
-    let mut pager = Pager::open(dir.db()).unwrap();
-    let catalog = Catalog::open(&mut pager).unwrap();
+    let pager = Pager::open(dir.db()).unwrap();
+    let catalog = Catalog::open(&pager).unwrap();
     let table = catalog.table("t").unwrap();
     assert_eq!(table.root_page, Some(12));
     let defaults: Vec<_> = table.columns.iter().map(|c| c.default.clone()).collect();
@@ -142,7 +142,7 @@ fn defaults_and_root_pages_survive_a_reopen() {
 fn parsed_statements_are_stored_through_the_ast() {
     let dir = TempDir::new();
     let mut pager = Pager::create(dir.db()).unwrap();
-    let mut catalog = Catalog::open(&mut pager).unwrap();
+    let mut catalog = Catalog::open(&pager).unwrap();
     let mut stmt = CreateTable {
         name: "built".to_string(),
         if_not_exists: false,
@@ -156,7 +156,7 @@ fn parsed_statements_are_stored_through_the_ast() {
     stmt.columns[0].primary_key = true;
     assert!(catalog.create_table(&mut pager, &stmt).unwrap());
     drop(catalog);
-    let catalog = Catalog::open(&mut pager).unwrap();
+    let catalog = Catalog::open(&pager).unwrap();
     assert_eq!(
         catalog.table("built").unwrap().columns[0].column_type,
         ColumnType::Integer
@@ -167,7 +167,7 @@ fn parsed_statements_are_stored_through_the_ast() {
 fn bad_tables_are_rejected_and_not_saved() {
     let dir = TempDir::new();
     let mut pager = Pager::create(dir.db()).unwrap();
-    let mut catalog = Catalog::open(&mut pager).unwrap();
+    let mut catalog = Catalog::open(&pager).unwrap();
     catalog
         .create_table_from_sql(&mut pager, "CREATE TABLE t (a INTEGER)")
         .unwrap();
@@ -183,7 +183,7 @@ fn bad_tables_are_rejected_and_not_saved() {
     }
     let again = "CREATE TABLE IF NOT EXISTS t (b INTEGER)";
     assert!(!catalog.create_table_from_sql(&mut pager, again).unwrap());
-    let reopened = Catalog::open(&mut pager).unwrap();
+    let reopened = Catalog::open(&pager).unwrap();
     assert_eq!(reopened.tables().len(), 1);
     assert_eq!(reopened.table("t").unwrap().columns[0].name, "a");
 }
@@ -199,7 +199,7 @@ fn indexes_survive_a_reopen_and_are_found_by_table() {
     let dir = TempDir::new();
     {
         let mut pager = Pager::create(dir.db()).unwrap();
-        let mut catalog = Catalog::open(&mut pager).unwrap();
+        let mut catalog = Catalog::open(&pager).unwrap();
         for sql in [
             "CREATE TABLE users (id INTEGER PRIMARY KEY, name TEXT, age INTEGER)",
             "CREATE TABLE posts (id INTEGER PRIMARY KEY, author INTEGER, title TEXT)",
@@ -217,8 +217,8 @@ fn indexes_survive_a_reopen_and_are_found_by_table() {
         }
         catalog.set_index_root(&mut pager, "users_name", 9).unwrap();
     }
-    let mut pager = Pager::open(dir.db()).unwrap();
-    let catalog = Catalog::open(&mut pager).unwrap();
+    let pager = Pager::open(dir.db()).unwrap();
+    let catalog = Catalog::open(&pager).unwrap();
     assert_eq!(catalog.indexes().len(), 3);
     let on_users: Vec<_> = catalog
         .indexes_for_table("users")
@@ -240,7 +240,7 @@ fn indexes_survive_a_reopen_and_are_found_by_table() {
 fn bad_indexes_are_rejected() {
     let dir = TempDir::new();
     let mut pager = Pager::create(dir.db()).unwrap();
-    let mut catalog = Catalog::open(&mut pager).unwrap();
+    let mut catalog = Catalog::open(&pager).unwrap();
     catalog
         .create_table_from_sql(&mut pager, "CREATE TABLE users (id INTEGER, name TEXT)")
         .unwrap();
@@ -262,7 +262,7 @@ fn bad_indexes_are_rejected() {
     ));
     let again = create_index("CREATE INDEX IF NOT EXISTS i ON users (id)");
     assert!(!catalog.create_index(&mut pager, &again).unwrap());
-    let reopened = Catalog::open(&mut pager).unwrap();
+    let reopened = Catalog::open(&pager).unwrap();
     assert_eq!(reopened.indexes().len(), 1);
     assert_eq!(reopened.index("i").unwrap().columns, vec!["name"]);
 }
@@ -272,7 +272,7 @@ fn drops_are_saved_and_a_table_takes_its_indexes_with_it() {
     let dir = TempDir::new();
     {
         let mut pager = Pager::create(dir.db()).unwrap();
-        let mut catalog = Catalog::open(&mut pager).unwrap();
+        let mut catalog = Catalog::open(&pager).unwrap();
         for sql in [
             "CREATE TABLE a (x INTEGER, y INTEGER)",
             "CREATE TABLE b (x INTEGER)",
@@ -286,8 +286,8 @@ fn drops_are_saved_and_a_table_takes_its_indexes_with_it() {
             assert!(catalog.execute(&mut pager, &stmt).unwrap(), "{sql}");
         }
     }
-    let mut pager = Pager::open(dir.db()).unwrap();
-    let catalog = Catalog::open(&mut pager).unwrap();
+    let pager = Pager::open(dir.db()).unwrap();
+    let catalog = Catalog::open(&pager).unwrap();
     assert!(catalog.table("a").is_none());
     assert!(catalog.table("b").is_some());
     let names: Vec<_> = catalog.indexes().iter().map(|i| i.name.as_str()).collect();
@@ -301,7 +301,7 @@ fn a_catalog_larger_than_one_page_survives_a_reopen() {
     let page_count;
     {
         let mut pager = Pager::create(dir.db()).unwrap();
-        let mut catalog = Catalog::open(&mut pager).unwrap();
+        let mut catalog = Catalog::open(&pager).unwrap();
         let mut sql = String::new();
         for i in 0..tables {
             sql.clear();
@@ -319,9 +319,9 @@ fn a_catalog_larger_than_one_page_survives_a_reopen() {
         assert_eq!(pager.page_count(), catalog.pages().len() as u64);
         page_count = pager.page_count();
     }
-    let mut pager = Pager::open(dir.db()).unwrap();
+    let pager = Pager::open(dir.db()).unwrap();
     assert_eq!(pager.page_count(), page_count);
-    let catalog = Catalog::open(&mut pager).unwrap();
+    let catalog = Catalog::open(&pager).unwrap();
     assert_eq!(catalog.pages().len() as u64, page_count);
     assert_eq!(catalog.tables().len(), tables);
     assert_eq!(catalog.indexes().len(), tables);
@@ -347,7 +347,7 @@ fn create_table(sql: &str) -> CreateTable {
 /// A database whose catalog spans three pages.
 fn big_database(dir: &TempDir) -> Pager {
     let mut pager = Pager::create(dir.db()).unwrap();
-    let mut catalog = Catalog::open(&mut pager).unwrap();
+    let mut catalog = Catalog::open(&pager).unwrap();
     for i in 0..220 {
         let sql =
             format!("CREATE TABLE table_with_a_long_name_{i} (id INTEGER, label TEXT, note TEXT)");
@@ -361,7 +361,7 @@ fn big_database(dir: &TempDir) -> Pager {
 
 fn small_database(dir: &TempDir) -> Pager {
     let mut pager = Pager::create(dir.db()).unwrap();
-    let mut catalog = Catalog::open(&mut pager).unwrap();
+    let mut catalog = Catalog::open(&pager).unwrap();
     catalog
         .create_table_from_sql(&mut pager, "CREATE TABLE t (a INTEGER, b TEXT NOT NULL)")
         .unwrap();
@@ -412,7 +412,7 @@ fn any_changed_byte_in_use_is_caught() {
         assert_corrupt(&mut pager);
     }
     pager.write_page(0, &original).unwrap();
-    assert!(Catalog::open(&mut pager).is_ok());
+    assert!(Catalog::open(&pager).is_ok());
 }
 
 #[test]
@@ -422,7 +422,7 @@ fn bytes_after_the_payload_are_ignored() {
     let mut page = read(&mut pager, 0);
     page[PAGE_SIZE - 1] = 0xff;
     pager.write_page(0, &page).unwrap();
-    assert_eq!(Catalog::open(&mut pager).unwrap().tables().len(), 1);
+    assert_eq!(Catalog::open(&pager).unwrap().tables().len(), 1);
 }
 
 #[test]
@@ -491,7 +491,7 @@ fn a_chain_into_a_non_catalog_page_is_caught() {
 fn chain_loops_are_caught() {
     let dir = TempDir::new();
     let mut pager = big_database(&dir);
-    assert!(Catalog::open(&mut pager).is_ok());
+    assert!(Catalog::open(&pager).is_ok());
 
     let mut second = read(&mut pager, 1);
     let following = u64::from_le_bytes(second[8..16].try_into().unwrap());

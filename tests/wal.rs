@@ -217,7 +217,7 @@ fn a_database_and_log_work_together_on_real_files() {
     db.commit(1).unwrap();
     db.sync_store().unwrap();
     drop(db);
-    let mut pager = Pager::open(temp.0.join("test.db")).unwrap();
+    let pager = Pager::open(temp.0.join("test.db")).unwrap();
     let mut data = [0; PAGE_SIZE];
     pager.read_page(0, &mut data).unwrap();
     assert_eq!(data, [2; PAGE_SIZE]);
