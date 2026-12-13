@@ -7,7 +7,7 @@
 //!
 //! Every node page starts with a 24 byte header, all little-endian: a CRC-32 of
 //! the rest of the header and the body, the bytes `BTRE`, a kind byte (1 for
-//! a leaf, 2 for an internal node), a zero byte, a `u16` cell count, a `u16`
+//! a leaf, 2 for an internal node, 3 for a freed page), a zero byte, a `u16` cell count, a `u16`
 //! body length, two zero bytes and a `u64` link. In a leaf the link is the next
 //! leaf to the right, or `u64::MAX` for the last leaf. In an internal node it is
 //! the child for keys below the first cell.
@@ -17,6 +17,12 @@
 //! key; that child holds keys from its key up to, but not including, the next
 //! cell's key. Keys compare as bytes, and inserting a key that is already in
 //! the tree replaces its value.
+//!
+//! A node below the root that falls under half full after a delete either
+//! merges with a sibling, when both fit in one page, or takes entries from it
+//! so the two end up about equally full. A merge frees the right-hand page by
+//! marking it freed, so a link that still points at it reads as damaged.
+//! Freed pages are not reused yet.
 //!
 //! The tree reads and writes through the pool, so changes reach the file when
 //! the pool is flushed. Writes do not go through the write-ahead log yet.
@@ -34,6 +40,7 @@ const HEADER_LEN: usize = 24;
 const BODY_MAX: usize = PAGE_SIZE - HEADER_LEN;
 const LEAF: u8 = 1;
 const INTERNAL: u8 = 2;
+const FREE: u8 = 3;
 /// The link of the last leaf.
 const NO_PAGE: u64 = u64::MAX;
 /// No real tree gets near this deep, so a deeper walk means pages loop.
@@ -220,6 +227,7 @@ impl Node {
                 }
                 Node::Internal { first: link, cells }
             }
+            FREE => return corrupt(number, "page was freed"),
             _ => return corrupt(number, "unknown node kind"),
         };
         if !body.rest.is_empty() {
@@ -262,6 +270,18 @@ fn read_node(pool: &mut BufferPool, number: u64) -> Result<Node, BTreeError> {
 
 fn write_node(pool: &mut BufferPool, number: u64, node: &Node) -> Result<(), BTreeError> {
     *pool.edit_page(number)? = node.encode();
+    Ok(())
+}
+
+/// Mark a page that left the tree as freed.
+fn free_page(pool: &mut BufferPool, number: u64) -> Result<(), BTreeError> {
+    let page = pool.edit_page(number)?;
+    *page = [0; PAGE_SIZE];
+    page[4..8].copy_from_slice(MAGIC);
+    page[8] = FREE;
+    page[16..24].copy_from_slice(&NO_PAGE.to_le_bytes());
+    let crc = crc32(&page[4..HEADER_LEN]);
+    page[..4].copy_from_slice(&crc.to_le_bytes());
     Ok(())
 }
 
@@ -355,6 +375,159 @@ fn grow_root(pool: &mut BufferPool, root: u64, cell: (Vec<u8>, u64)) -> Result<(
             cells: vec![cell],
         },
     )
+}
+
+/// Where to cut the cells of two siblings so the halves are as even as
+/// possible. In internal nodes the cell at the cut moves up to the parent and
+/// counts toward neither half. The halves are never empty.
+fn even_cut(lens: &[usize], internal: bool) -> usize {
+    let total: usize = lens.iter().sum();
+    let mut best = (usize::MAX, 1);
+    let mut left = 0;
+    for cut in 1..lens.len() - usize::from(internal) {
+        left += lens[cut - 1];
+        let right = total - left - if internal { lens[cut] } else { 0 };
+        if left.max(right) < best.0 {
+            best = (left.max(right), cut);
+        }
+    }
+    best.1
+}
+
+/// A node below the root that needs a sibling's help: less than half full.
+fn underfull(node: &Node) -> bool {
+    node.body_len() * 2 < BODY_MAX
+}
+
+/// Fix the too-empty child at position `i` of an internal node, whose new
+/// contents are `node`. Position 0 is `first` and position `i` is
+/// `cells[i - 1]`. The child pairs with its left sibling, or with its right
+/// one when it is the first child. If both fit in one page they merge into
+/// the left page, the right page is freed and its separator leaves `cells`.
+/// Otherwise the pair is cut evenly and the separator between them changes.
+fn rebalance(
+    pool: &mut BufferPool,
+    first: u64,
+    cells: &mut Vec<(Vec<u8>, u64)>,
+    i: usize,
+    node: Node,
+) -> Result<(), BTreeError> {
+    // The pair is children j and j + 1, split by cells[j].
+    let j = i.saturating_sub(1);
+    let left_page = if j == 0 { first } else { cells[j - 1].1 };
+    let right_page = cells[j].1;
+    let (left, right) = if i == j {
+        (node, read_node(pool, right_page)?)
+    } else {
+        (read_node(pool, left_page)?, node)
+    };
+    match (left, right) {
+        (
+            Node::Leaf {
+                entries: mut all, ..
+            },
+            Node::Leaf { entries, next },
+        ) => {
+            all.extend(entries);
+            let lens: Vec<usize> = all.iter().map(|(k, v)| leaf_cell_len(k, v)).collect();
+            if lens.iter().sum::<usize>() <= BODY_MAX {
+                write_node(pool, left_page, &Node::Leaf { entries: all, next })?;
+                free_page(pool, right_page)?;
+                cells.remove(j);
+            } else {
+                let upper = all.split_off(even_cut(&lens, false));
+                cells[j].0 = upper[0].0.clone();
+                let lower = Node::Leaf {
+                    entries: all,
+                    next: right_page,
+                };
+                write_node(pool, left_page, &lower)?;
+                write_node(
+                    pool,
+                    right_page,
+                    &Node::Leaf {
+                        entries: upper,
+                        next,
+                    },
+                )?;
+            }
+        }
+        (
+            Node::Internal {
+                first: left_first,
+                cells: mut all,
+            },
+            Node::Internal {
+                first: right_first,
+                cells: upper,
+            },
+        ) => {
+            // The separator comes down between the two halves.
+            all.push((cells[j].0.clone(), right_first));
+            all.extend(upper);
+            let lens: Vec<usize> = all.iter().map(|(k, _)| internal_cell_len(k)).collect();
+            if lens.iter().sum::<usize>() <= BODY_MAX {
+                let merged = Node::Internal {
+                    first: left_first,
+                    cells: all,
+                };
+                write_node(pool, left_page, &merged)?;
+                free_page(pool, right_page)?;
+                cells.remove(j);
+            } else {
+                let mut upper = all.split_off(even_cut(&lens, true));
+                let (separator, upper_first) = upper.remove(0);
+                cells[j].0 = separator;
+                let lower = Node::Internal {
+                    first: left_first,
+                    cells: all,
+                };
+                write_node(pool, left_page, &lower)?;
+                let upper = Node::Internal {
+                    first: upper_first,
+                    cells: upper,
+                };
+                write_node(pool, right_page, &upper)?;
+            }
+        }
+        _ => return corrupt(left_page, "siblings are at different depths"),
+    }
+    Ok(())
+}
+
+type DeleteResult = Result<Option<(Vec<u8>, Node)>, BTreeError>;
+
+/// Delete `key` below `number`. When the key is there, return its value and
+/// the node's new contents without writing them: the caller writes the node
+/// back, splits it or rebalances it, since a node left too empty needs its
+/// parent's help. Nothing is written for a missing key.
+fn delete_below(pool: &mut BufferPool, number: u64, key: &[u8], depth: usize) -> DeleteResult {
+    if depth > MAX_DEPTH {
+        return corrupt(number, "tree is deeper than any real tree");
+    }
+    match read_node(pool, number)? {
+        Node::Leaf { mut entries, next } => {
+            let Ok(i) = entries.binary_search_by(|(k, _)| k.as_slice().cmp(key)) else {
+                return Ok(None);
+            };
+            let (_, old) = entries.remove(i);
+            Ok(Some((old, Node::Leaf { entries, next })))
+        }
+        Node::Internal { first, mut cells } => {
+            let i = cells.partition_point(|(cell, _)| cell.as_slice() <= key);
+            let child = if i == 0 { first } else { cells[i - 1].1 };
+            let Some((old, node)) = delete_below(pool, child, key, depth + 1)? else {
+                return Ok(None);
+            };
+            if underfull(&node) {
+                rebalance(pool, first, &mut cells, i, node)?;
+            } else if let Some(cell) = store(pool, child, node)? {
+                // A longer separator from below can overflow the child.
+                cells.insert(i, cell);
+            }
+            Ok(Some((old, Node::Internal { first, cells })))
+        }
+    }
 }
 
 type InsertResult = Result<(Option<Vec<u8>>, Option<(Vec<u8>, u64)>), BTreeError>;
@@ -493,6 +666,36 @@ impl BTree {
             grow_root(pool, self.root, cell)?;
         }
         Ok(old)
+    }
+
+    /// Delete `key`, returning the value it had, or `None` without writing
+    /// anything when the key is not in the tree.
+    ///
+    /// Nodes left less than half full merge with or borrow from a sibling on
+    /// the way back up. When the root is an internal node left with one
+    /// child, that child's contents move into the root page and the child
+    /// page is freed, so the tree gets shorter and the root page number does
+    /// not change.
+    pub fn delete(&self, pool: &mut BufferPool, key: &[u8]) -> Result<Option<Vec<u8>>, BTreeError> {
+        if key.len() > MAX_KEY_LEN {
+            return Ok(None);
+        }
+        let Some((old, root)) = delete_below(pool, self.root, key, 0)? else {
+            return Ok(None);
+        };
+        match root {
+            Node::Internal { first, cells } if cells.is_empty() => {
+                let child = *pool.read_page(first)?;
+                *pool.edit_page(self.root)? = child;
+                free_page(pool, first)?;
+            }
+            root => {
+                if let Some(cell) = store(pool, self.root, root)? {
+                    grow_root(pool, self.root, cell)?;
+                }
+            }
+        }
+        Ok(Some(old))
     }
 
     /// Entries with keys between `start` and `end`, in key order.
@@ -1008,5 +1211,100 @@ mod tests {
         .unwrap();
         let error = tree.check(&mut pool).unwrap_err().to_string();
         assert!(error.contains("outside its parent's range"), "{error}");
+    }
+
+    /// Every page's bytes, to show that a call wrote nothing.
+    fn snapshot(pool: &mut BufferPool) -> Vec<Page> {
+        (0..pool.page_count())
+            .map(|n| *pool.read_page(n).unwrap())
+            .collect()
+    }
+
+    #[test]
+    fn deleting_a_missing_key_writes_nothing() {
+        let temp = TempDir::new();
+        let mut pool = temp.pool();
+        let tree = BTree::create(&mut pool).unwrap();
+        assert_eq!(tree.delete(&mut pool, b"").unwrap(), None);
+        assert_eq!(tree.delete(&mut pool, b"missing").unwrap(), None);
+        for n in (0..400u16).step_by(2) {
+            tree.insert(&mut pool, &n.to_be_bytes(), &[1; 30]).unwrap();
+        }
+        let before = snapshot(&mut pool);
+        for n in (1..401u16).step_by(2) {
+            assert_eq!(tree.delete(&mut pool, &n.to_be_bytes()).unwrap(), None);
+        }
+        assert_eq!(
+            tree.delete(&mut pool, &vec![0; MAX_KEY_LEN + 1]).unwrap(),
+            None
+        );
+        assert_eq!(snapshot(&mut pool), before);
+        assert_eq!(tree.check(&mut pool).unwrap().entries, 200);
+    }
+
+    #[test]
+    fn deleting_the_only_key_leaves_an_empty_root_leaf() {
+        let temp = TempDir::new();
+        let mut pool = temp.pool();
+        let tree = BTree::create(&mut pool).unwrap();
+        tree.insert(&mut pool, b"k", b"v").unwrap();
+        assert_eq!(tree.delete(&mut pool, b"k").unwrap(), Some(b"v".to_vec()));
+        assert_eq!(tree.delete(&mut pool, b"k").unwrap(), None);
+        assert_eq!(tree.get(&mut pool, b"k").unwrap(), None);
+        assert_eq!(
+            read_node(&mut pool, tree.root()).unwrap(),
+            Node::Leaf {
+                entries: vec![],
+                next: NO_PAGE
+            }
+        );
+        assert_eq!(tree.check(&mut pool).unwrap().entries, 0);
+        tree.insert(&mut pool, b"k", b"again").unwrap();
+        assert_eq!(tree.get(&mut pool, b"k").unwrap(), Some(b"again".to_vec()));
+    }
+
+    #[test]
+    fn deleting_every_key_empties_the_tree_and_it_fills_again() {
+        let temp = TempDir::new();
+        let mut pool = temp.pool();
+        let tree = BTree::create(&mut pool).unwrap();
+        for round in 0..2u8 {
+            for n in 0..600u16 {
+                tree.insert(&mut pool, &n.to_be_bytes(), &[round; 50])
+                    .unwrap();
+            }
+            assert!(tree.check(&mut pool).unwrap().height >= 2);
+            for n in 0..600u16 {
+                assert_eq!(
+                    tree.delete(&mut pool, &n.to_be_bytes()).unwrap(),
+                    Some(vec![round; 50])
+                );
+                assert_eq!(tree.check(&mut pool).unwrap().entries, 599 - usize::from(n));
+            }
+            assert_eq!(
+                tree.check(&mut pool).unwrap(),
+                TreeShape {
+                    height: 1,
+                    internal_pages: 0,
+                    leaf_pages: 1,
+                    entries: 0
+                }
+            );
+        }
+    }
+
+    #[test]
+    fn freed_pages_read_as_damaged() {
+        let temp = TempDir::new();
+        let mut pool = temp.pool();
+        let tree = BTree::create(&mut pool).unwrap();
+        let other = BTree::create(&mut pool).unwrap();
+        free_page(&mut pool, other.root()).unwrap();
+        assert!(reason(read_node(&mut pool, other.root())).contains("page was freed"));
+        assert!(matches!(
+            BTree::open(&mut pool, other.root()),
+            Err(BTreeError::Corrupt(_))
+        ));
+        BTree::open(&mut pool, tree.root()).unwrap();
     }
 }
