@@ -1471,4 +1471,67 @@ mod tests {
         assert_eq!(right_leaves[..2], left_leaves[3..]);
         assert_eq!(tree.check(&mut pool).unwrap().height, 3);
     }
+
+    fn is_freed(pool: &mut BufferPool, page: u64) -> bool {
+        matches!(read_node(pool, page), Err(BTreeError::Corrupt(reason)) if reason.contains("freed"))
+    }
+
+    #[test]
+    fn an_underfull_leaf_merges_into_its_left_sibling() {
+        let temp = TempDir::new();
+        let mut pool = temp.pool();
+        let tree = build(
+            &mut pool,
+            vec![
+                Spec::Leaf(vec![0, 1]),
+                Spec::Leaf(vec![10, 11]),
+                Spec::Leaf(vec![20, 21]),
+            ],
+        );
+        let (pages, _) = inner(&mut pool, tree.root());
+        delete_long(&mut pool, tree, 11);
+        assert_eq!(
+            inner(&mut pool, tree.root()),
+            (vec![pages[0], pages[2]], vec![20])
+        );
+        assert_eq!(leaf_keys(&mut pool, pages[0]), (vec![0, 1, 10], pages[2]));
+        assert!(is_freed(&mut pool, pages[1]));
+    }
+
+    #[test]
+    fn an_underfull_first_leaf_merges_with_its_right_sibling() {
+        let temp = TempDir::new();
+        let mut pool = temp.pool();
+        let tree = build(
+            &mut pool,
+            vec![
+                Spec::Leaf(vec![0, 1]),
+                Spec::Leaf(vec![10, 11]),
+                Spec::Leaf(vec![20, 21]),
+            ],
+        );
+        let (pages, _) = inner(&mut pool, tree.root());
+        delete_long(&mut pool, tree, 0);
+        assert_eq!(
+            inner(&mut pool, tree.root()),
+            (vec![pages[0], pages[2]], vec![20])
+        );
+        assert_eq!(leaf_keys(&mut pool, pages[0]), (vec![1, 10, 11], pages[2]));
+        assert!(is_freed(&mut pool, pages[1]));
+    }
+
+    #[test]
+    fn a_leaf_that_stays_half_full_is_left_alone() {
+        let temp = TempDir::new();
+        let mut pool = temp.pool();
+        let tree = build(
+            &mut pool,
+            vec![Spec::Leaf(vec![0, 1, 2]), Spec::Leaf(vec![10, 11])],
+        );
+        let (pages, _) = inner(&mut pool, tree.root());
+        delete_long(&mut pool, tree, 2);
+        assert_eq!(inner(&mut pool, tree.root()), (pages.clone(), vec![10]));
+        assert_eq!(leaf_keys(&mut pool, pages[0]), (vec![0, 1], pages[1]));
+        assert_eq!(leaf_keys(&mut pool, pages[1]), (vec![10, 11], NO_PAGE));
+    }
 }
