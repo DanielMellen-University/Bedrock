@@ -23,6 +23,12 @@
 //! After the passes the page store is synced, and an `Abort` record is
 //! appended for each in flight transaction so its id is closed in the log.
 //! Running recovery again gives the same pages.
+//!
+//! `checkpoint` runs the same redo and undo passes while the database is
+//! open, syncs the database file and then trims the log to its header. A
+//! crash at any point before the trim leaves the whole log in place, so the
+//! next recovery repeats the work; after the trim the database file alone
+//! holds every committed change.
 
 use std::{collections::BTreeMap, io, path::Path};
 
@@ -231,10 +237,122 @@ pub fn recover_files(
     recover(&mut pager, &mut wal)
 }
 
+/// What a checkpoint found and did.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct CheckpointReport {
+    /// Records read from the log.
+    pub records_scanned: u64,
+    /// Page images copied forward from committed transactions.
+    pub pages_redone: u64,
+    /// Page images copied back for aborted transactions.
+    pub pages_undone: u64,
+    /// Log size in bytes before the checkpoint.
+    pub log_bytes_before: u64,
+    /// Log size in bytes after the checkpoint.
+    pub log_bytes_after: u64,
+}
+
+/// Copy every logged change into `store`, sync it and trim `wal`.
+///
+/// Committed page images are written in log order and aborted ones are
+/// undone, exactly as `recover` would, so the store ends up holding only
+/// committed data. The store is synced before the log is trimmed, which
+/// means a crash anywhere in between leaves a log that recovery can replay.
+///
+/// Every transaction in the log must be finished. A log with a transaction
+/// that has no `Commit` or `Abort` record fails with `InvalidInput` before
+/// any page changes, since its undo images would be lost.
+pub fn checkpoint<S: PageStore, L: LogIo>(
+    store: &mut S,
+    wal: &mut Wal<L>,
+) -> io::Result<CheckpointReport> {
+    wal.sync()?;
+    let log_bytes_before = wal.byte_len();
+    let records = wal.read_all()?;
+    let analysis = analyze(&records, store.page_count())?;
+    if analysis.count(Outcome::InFlight) > 0 {
+        return Err(io::Error::new(
+            io::ErrorKind::InvalidInput,
+            "a transaction in the log is still running",
+        ));
+    }
+    let pages_redone = redo(store, &records, &analysis)?;
+    let pages_undone = undo(store, &records, &analysis)?;
+    store.sync()?;
+    wal.reset()?;
+    Ok(CheckpointReport {
+        records_scanned: records.len() as u64,
+        pages_redone,
+        pages_undone,
+        log_bytes_before,
+        log_bytes_after: wal.byte_len(),
+    })
+}
+
+/// Open a database file and its log, `recover` them and then
+/// `checkpoint`, leaving a log that holds only its header.
+pub fn checkpoint_files(
+    db_path: impl AsRef<Path>,
+    wal_path: impl AsRef<Path>,
+) -> io::Result<(RecoveryReport, CheckpointReport)> {
+    let mut pager = Pager::open(db_path)?;
+    let mut wal = Wal::open(wal_path)?;
+    let recovered = recover(&mut pager, &mut wal)?;
+    let checkpointed = checkpoint(&mut pager, &mut wal)?;
+    Ok((recovered, checkpointed))
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::{pager::PAGE_SIZE, wal::Page};
+    use crate::{
+        pager::PAGE_SIZE,
+        wal::{HEADER_LEN, Page},
+    };
+
+    #[derive(Default)]
+    struct MemLog(Vec<u8>);
+
+    impl LogIo for MemLog {
+        fn size(&mut self) -> io::Result<u64> {
+            Ok(self.0.len() as u64)
+        }
+
+        fn read_at(&mut self, offset: u64, buf: &mut [u8]) -> io::Result<()> {
+            let start = offset as usize;
+            let Some(bytes) = self.0.get(start..start + buf.len()) else {
+                return Err(io::ErrorKind::UnexpectedEof.into());
+            };
+            buf.copy_from_slice(bytes);
+            Ok(())
+        }
+
+        fn write_at(&mut self, offset: u64, bytes: &[u8]) -> io::Result<()> {
+            let start = offset as usize;
+            if self.0.len() < start + bytes.len() {
+                self.0.resize(start + bytes.len(), 0);
+            }
+            self.0[start..start + bytes.len()].copy_from_slice(bytes);
+            Ok(())
+        }
+
+        fn set_len(&mut self, len: u64) -> io::Result<()> {
+            self.0.resize(len as usize, 0);
+            Ok(())
+        }
+
+        fn sync(&mut self) -> io::Result<()> {
+            Ok(())
+        }
+    }
+
+    fn wal_with(records: Vec<Record>) -> Wal<MemLog> {
+        let mut wal = Wal::create_in(MemLog::default()).unwrap();
+        for record in records {
+            wal.append(&record).unwrap();
+        }
+        wal
+    }
 
     struct MemStore(Vec<Box<Page>>);
 
@@ -453,5 +571,63 @@ mod tests {
         );
         assert_eq!(undone, 1);
         assert_eq!(store.first_bytes(), [2]);
+    }
+
+    #[test]
+    fn checkpoint_applies_commits_undoes_aborts_and_trims_the_log() {
+        let mut store = store_with(&[0, 0, 7]);
+        let mut wal = wal_with(vec![
+            Record::Begin { tx_id: 1 },
+            write(1, 0, 0, 10),
+            Record::Commit { tx_id: 1 },
+            Record::Begin { tx_id: 2 },
+            write(2, 1, 0, 20),
+            Record::Commit { tx_id: 2 },
+            Record::Begin { tx_id: 3 },
+            write(3, 2, 0, 7),
+            Record::Abort { tx_id: 3 },
+        ]);
+        let before = wal.byte_len();
+        let report = checkpoint(&mut store, &mut wal).unwrap();
+        assert_eq!(store.first_bytes(), [10, 20, 0]);
+        assert_eq!(
+            report,
+            CheckpointReport {
+                records_scanned: 9,
+                pages_redone: 2,
+                pages_undone: 1,
+                log_bytes_before: before,
+                log_bytes_after: HEADER_LEN as u64,
+            }
+        );
+        assert_eq!(wal.byte_len(), HEADER_LEN as u64);
+        assert_eq!(wal.last_lsn(), 0);
+        assert!(wal.read_all().unwrap().is_empty());
+    }
+
+    #[test]
+    fn checkpoint_refuses_a_log_with_a_running_transaction() {
+        let mut store = store_with(&[5]);
+        let mut wal = wal_with(vec![
+            Record::Begin { tx_id: 1 },
+            write(1, 0, 0, 5),
+            Record::Commit { tx_id: 1 },
+            Record::Begin { tx_id: 2 },
+        ]);
+        let before = wal.byte_len();
+        let error = checkpoint(&mut store, &mut wal).unwrap_err();
+        assert_eq!(error.kind(), io::ErrorKind::InvalidInput);
+        assert_eq!(wal.byte_len(), before);
+        assert_eq!(store.first_bytes(), [5]);
+    }
+
+    #[test]
+    fn checkpoint_of_an_empty_log_changes_nothing() {
+        let mut store = store_with(&[3, 4]);
+        let mut wal = wal_with(Vec::new());
+        let report = checkpoint(&mut store, &mut wal).unwrap();
+        assert_eq!(report.records_scanned, 0);
+        assert_eq!(report.log_bytes_before, report.log_bytes_after);
+        assert_eq!(store.first_bytes(), [3, 4]);
     }
 }
