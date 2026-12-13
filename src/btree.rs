@@ -342,6 +342,21 @@ fn store(
     }
 }
 
+/// Move the lower half of a split root to a new page and make the root an
+/// internal node over both halves, so the root page number stays the same.
+fn grow_root(pool: &mut BufferPool, root: u64, cell: (Vec<u8>, u64)) -> Result<(), BTreeError> {
+    let lower = *pool.read_page(root)?;
+    let first = pool.append_page(&lower)?;
+    write_node(
+        pool,
+        root,
+        &Node::Internal {
+            first,
+            cells: vec![cell],
+        },
+    )
+}
+
 type InsertResult = Result<(Option<Vec<u8>>, Option<(Vec<u8>, u64)>), BTreeError>;
 
 /// Insert below `number` and return the old value plus any split for the
@@ -475,16 +490,7 @@ impl BTree {
         }
         let (old, split) = insert_below(pool, self.root, key, value, 0)?;
         if let Some(cell) = split {
-            let lower = *pool.read_page(self.root)?;
-            let first = pool.append_page(&lower)?;
-            write_node(
-                pool,
-                self.root,
-                &Node::Internal {
-                    first,
-                    cells: vec![cell],
-                },
-            )?;
+            grow_root(pool, self.root, cell)?;
         }
         Ok(old)
     }
