@@ -83,9 +83,9 @@ depth, empty leaves and leaf links. The tests compare thousands of inserts and
 deletes in random, sequential and reverse order, plus mixed workloads, against
 a `BTreeMap`, running `check` as they go.
 
-Not done yet: tables and indexes still keep their rows in page chains instead
-of the tree, freed pages are not reused, and tree writes do not go through the
-log.
+Not done yet: tables still keep their rows in page chains instead of the
+tree, freed pages are not reused, and tree writes do not go through the log.
+Secondary indexes do use the tree (see below).
 
 ## Write-ahead log
 
@@ -189,8 +189,8 @@ write-ahead log yet.
 ## SQL engine and shell
 
 `bedrock::engine::Database` opens a database file and runs SQL against it.
-`CREATE TABLE`, `DROP TABLE`, `INSERT`, `SELECT ... WHERE`, `UPDATE` and
-`DELETE` work today. `SELECT` can sort and cut its rows with `ORDER BY`,
+`CREATE TABLE`, `DROP TABLE`, `CREATE INDEX`, `DROP INDEX`, `INSERT`,
+`SELECT ... WHERE`, `UPDATE` and `DELETE` work today. `SELECT` can sort and cut its rows with `ORDER BY`,
 `LIMIT` and `OFFSET`, and fold them with `COUNT`, `SUM`, `AVG`, `MIN`, `MAX`
 and `GROUP BY`.
 
@@ -204,8 +204,8 @@ let stats = db.query("SELECT COUNT(*), AVG(price) FROM items")?;
 ```
 
 Each table keeps its rows in a chain of pages that starts at the root page
-recorded in the catalog. Rows are stored in insertion order and every query
-scans the whole chain; the B-tree will replace this later. `INSERT` checks
+recorded in the catalog. Rows are stored in insertion order. A query scans the
+whole chain unless an index can answer its `WHERE` clause. `INSERT` checks
 the column count, the types, `NOT NULL` and every `PRIMARY KEY` and `UNIQUE`
 key before anything is written, and `UPDATE` checks the same for the changed
 rows. Every statement is synced to disk before it returns, so its changes
@@ -215,8 +215,8 @@ Expressions support `=`, `!=`, `<`, `<=`, `>`, `>=`, `AND`, `OR`,
 `NOT`, `IS [NOT] NULL`, `IN`, `BETWEEN`, `LIKE`, `||`, unary minus and
 `+ - * / %`. Comparisons with `NULL` are unknown, and `WHERE` keeps only rows
 whose condition is true. Integer math fails on overflow, and division by zero
-gives `NULL`. Joins, indexes and `SELECT DISTINCT` parse but return a "not supported yet"
-error for now.
+gives `NULL`. Joins and `SELECT DISTINCT` parse but return a "not supported yet" error
+for now.
 
 `ORDER BY` sorts by one or more terms, each `ASC` (the default) or `DESC`. A
 term can be a column, an expression, a select-list alias or the 1-based
@@ -281,14 +281,62 @@ id | name
 
 Statements end with a semicolon and may span lines. `.help` lists what is
 supported and `.quit` or `.exit` leaves. Shell extras: `.tables` lists
-tables, `.schema [TABLE]` prints the `CREATE TABLE` for one table or all
-of them, `.timer on|off` prints how long each statement takes, and
+tables, `.schema [TABLE]` prints the `CREATE TABLE` and `CREATE INDEX`
+statements for one table or all of them, `.timer on|off` prints how long each statement takes, and
 `.import FILE TABLE` imports a CSV file whose first row names the columns
 to fill (quoted fields, `NULL` for unquoted empty fields, one statement so
 a bad row imports nothing). Piped input runs as a script with
 no prompts, so `cargo run -- shop.db < setup.sql` works too. A failed
 statement prints an error and the session goes on; a script with any error
 exits with status 1.
+
+## Secondary indexes
+
+`CREATE [UNIQUE] INDEX name ON table (col, ...)` builds a B-tree over the
+rows already in the table, and `DROP INDEX` removes it. The definition
+and the tree's root page live in the catalog, so indexes survive closing and
+reopening the file.
+
+```sql
+CREATE TABLE orders (id INTEGER PRIMARY KEY, customer TEXT, total REAL);
+CREATE INDEX orders_customer ON orders (customer, total);
+SELECT id FROM orders WHERE customer = 'ada' AND total >= 50;
+```
+
+Each index key is the row's indexed values followed by the row's location
+(its page and slot), so many rows can share a value. Values are encoded so
+that comparing keys as bytes sorts them the way `Value::compare` does:
+`NULL` first, numbers by value, text and blobs by bytes.
+
+Every `INSERT`, `UPDATE` and `DELETE` keeps the table's indexes in step.
+Before anything is written, each key is checked to fit in a tree node (about
+1000 bytes of indexed values) and `UNIQUE` indexes reject duplicates the way
+`UNIQUE` columns do, with `NULL`s allowed to repeat. A rewrite after an
+`UPDATE` or `DELETE` can move rows, so the index then deletes the keys
+that no longer match a row and inserts the new ones.
+
+A `SELECT` uses an index when its `WHERE` clause has `AND`ed conditions
+that compare a column with a constant: `=`, `<`, `<=`, `>`, `>=`, `BETWEEN` or
+`IS NULL`. An index serves equality on its leading columns and then a range
+on the next one, and the index matching the most columns wins. The lookup
+reads only the index pages on the way and the table pages that hold the
+matching rows; the full `WHERE` still runs on those rows. Without
+`ORDER BY`, rows found through an index come back in index order.
+`Database::explain` shows the choice without running the query:
+
+```rust
+assert_eq!(
+    db.explain("SELECT id FROM orders WHERE customer = 'ada' AND total >= 50")?,
+    "SEARCH orders USING INDEX orders_customer (customer = ? AND total >= ?)"
+);
+assert_eq!(db.explain("SELECT id FROM orders WHERE total > 10")?, "SCAN orders");
+```
+
+`tests/index.rs` runs hundreds of random `WHERE` clauses against two
+copies of the same table, one indexed and one not, through inserts, updates
+and deletes, and checks that both return the same rows. Another test damages
+a table page and shows that an index lookup that never needs that page still
+works while a full scan fails.
 
 ## One writer, many readers
 

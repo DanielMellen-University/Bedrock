@@ -1,6 +1,7 @@
 //! Page-backed B+tree that maps byte keys to byte values.
 //!
-//! A tree lives in pages from a [`BufferPool`]. Its root page number never
+//! A tree lives in pages from any [`Pages`] source, such as a
+//! [`BufferPool`](crate::buffer_pool::BufferPool). Its root page number never
 //! changes, so a caller can record it once (in the catalog, say) and reopen the
 //! tree later. When the root fills up, its contents move to a new page and the
 //! root becomes an internal node above that page and its new sibling.
@@ -24,13 +25,13 @@
 //! marking it freed, so a link that still points at it reads as damaged.
 //! Freed pages are not reused yet.
 //!
-//! The tree reads and writes through the pool, so changes reach the file when
-//! the pool is flushed. Writes do not go through the write-ahead log yet.
+//! The tree reads and writes through its page source, so changes reach the
+//! file when that source is flushed. Writes do not go through the write-ahead log yet.
 
 use std::{collections::HashSet, fmt, io, ops::Bound};
 
 use crate::{
-    buffer_pool::{BufferPool, Page},
+    buffer_pool::{Page, Pages, ReadPages},
     pager::PAGE_SIZE,
     wal::crc32,
 };
@@ -264,17 +265,17 @@ impl<'a> Reader<'a> {
     }
 }
 
-fn read_node(pool: &mut BufferPool, number: u64) -> Result<Node, BTreeError> {
+fn read_node(pool: &mut impl ReadPages, number: u64) -> Result<Node, BTreeError> {
     Node::decode(number, pool.read_page(number)?)
 }
 
-fn write_node(pool: &mut BufferPool, number: u64, node: &Node) -> Result<(), BTreeError> {
+fn write_node(pool: &mut impl Pages, number: u64, node: &Node) -> Result<(), BTreeError> {
     *pool.edit_page(number)? = node.encode();
     Ok(())
 }
 
 /// Mark a page that left the tree as freed.
-fn free_page(pool: &mut BufferPool, number: u64) -> Result<(), BTreeError> {
+fn free_page(pool: &mut impl Pages, number: u64) -> Result<(), BTreeError> {
     let page = pool.edit_page(number)?;
     *page = [0; PAGE_SIZE];
     page[4..8].copy_from_slice(MAGIC);
@@ -313,7 +314,7 @@ fn split_point(lens: &[usize]) -> usize {
 /// page. It returns the first key of the new page and its number, for the
 /// parent to add.
 fn store(
-    pool: &mut BufferPool,
+    pool: &mut impl Pages,
     number: u64,
     node: Node,
 ) -> Result<Option<(Vec<u8>, u64)>, BTreeError> {
@@ -364,7 +365,7 @@ fn store(
 
 /// Move the lower half of a split root to a new page and make the root an
 /// internal node over both halves, so the root page number stays the same.
-fn grow_root(pool: &mut BufferPool, root: u64, cell: (Vec<u8>, u64)) -> Result<(), BTreeError> {
+fn grow_root(pool: &mut impl Pages, root: u64, cell: (Vec<u8>, u64)) -> Result<(), BTreeError> {
     let lower = *pool.read_page(root)?;
     let first = pool.append_page(&lower)?;
     write_node(
@@ -406,7 +407,7 @@ fn underfull(node: &Node) -> bool {
 /// the left page, the right page is freed and its separator leaves `cells`.
 /// Otherwise the pair is cut evenly and the separator between them changes.
 fn rebalance(
-    pool: &mut BufferPool,
+    pool: &mut impl Pages,
     first: u64,
     cells: &mut Vec<(Vec<u8>, u64)>,
     i: usize,
@@ -501,7 +502,7 @@ type DeleteResult = Result<Option<(Vec<u8>, Node)>, BTreeError>;
 /// the node's new contents without writing them: the caller writes the node
 /// back, splits it or rebalances it, since a node left too empty needs its
 /// parent's help. Nothing is written for a missing key.
-fn delete_below(pool: &mut BufferPool, number: u64, key: &[u8], depth: usize) -> DeleteResult {
+fn delete_below(pool: &mut impl Pages, number: u64, key: &[u8], depth: usize) -> DeleteResult {
     if depth > MAX_DEPTH {
         return corrupt(number, "tree is deeper than any real tree");
     }
@@ -535,7 +536,7 @@ type InsertResult = Result<(Option<Vec<u8>>, Option<(Vec<u8>, u64)>), BTreeError
 /// Insert below `number` and return the old value plus any split for the
 /// caller to add to its own node.
 fn insert_below(
-    pool: &mut BufferPool,
+    pool: &mut impl Pages,
     number: u64,
     key: &[u8],
     value: &[u8],
@@ -598,7 +599,7 @@ pub struct TreeShape {
 /// A handle to one B-tree, named by its root page.
 ///
 /// The handle holds no pages itself. Every call reads and writes through the
-/// buffer pool it is given, so the same pool can hold many trees.
+/// page source it is given, so the same source can hold many trees.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct BTree {
     root: u64,
@@ -606,7 +607,7 @@ pub struct BTree {
 
 impl BTree {
     /// Append an empty leaf as the root of a new tree.
-    pub fn create(pool: &mut BufferPool) -> Result<BTree, BTreeError> {
+    pub fn create(pool: &mut impl Pages) -> Result<BTree, BTreeError> {
         let empty = Node::Leaf {
             entries: Vec::new(),
             next: NO_PAGE,
@@ -617,7 +618,7 @@ impl BTree {
 
     /// Open the tree whose root is page `root`, checking that the page is a
     /// B-tree node.
-    pub fn open(pool: &mut BufferPool, root: u64) -> Result<BTree, BTreeError> {
+    pub fn open(pool: &mut impl ReadPages, root: u64) -> Result<BTree, BTreeError> {
         read_node(pool, root)?;
         Ok(BTree { root })
     }
@@ -628,7 +629,11 @@ impl BTree {
     }
 
     /// Find the value stored for `key`.
-    pub fn get(&self, pool: &mut BufferPool, key: &[u8]) -> Result<Option<Vec<u8>>, BTreeError> {
+    pub fn get(
+        &self,
+        pool: &mut impl ReadPages,
+        key: &[u8],
+    ) -> Result<Option<Vec<u8>>, BTreeError> {
         let mut number = self.root;
         for _ in 0..MAX_DEPTH {
             match read_node(pool, number)? {
@@ -651,7 +656,7 @@ impl BTree {
     /// the two halves, so the root page number does not change.
     pub fn insert(
         &self,
-        pool: &mut BufferPool,
+        pool: &mut impl Pages,
         key: &[u8],
         value: &[u8],
     ) -> Result<Option<Vec<u8>>, BTreeError> {
@@ -676,7 +681,7 @@ impl BTree {
     /// child, that child's contents move into the root page and the child
     /// page is freed, so the tree gets shorter and the root page number does
     /// not change.
-    pub fn delete(&self, pool: &mut BufferPool, key: &[u8]) -> Result<Option<Vec<u8>>, BTreeError> {
+    pub fn delete(&self, pool: &mut impl Pages, key: &[u8]) -> Result<Option<Vec<u8>>, BTreeError> {
         if key.len() > MAX_KEY_LEN {
             return Ok(None);
         }
@@ -704,7 +709,7 @@ impl BTree {
     /// links to the right until a key passes `end`.
     pub fn range(
         &self,
-        pool: &mut BufferPool,
+        pool: &mut impl ReadPages,
         start: Bound<&[u8]>,
         end: Bound<&[u8]>,
     ) -> Result<Vec<Entry>, BTreeError> {
@@ -754,7 +759,7 @@ impl BTree {
     }
 
     /// Every entry in key order.
-    pub fn entries(&self, pool: &mut BufferPool) -> Result<Vec<Entry>, BTreeError> {
+    pub fn entries(&self, pool: &mut impl ReadPages) -> Result<Vec<Entry>, BTreeError> {
         self.range(pool, Bound::Unbounded, Bound::Unbounded)
     }
 
@@ -762,7 +767,7 @@ impl BTree {
     /// the range their parent gives them, every leaf at the same depth, no
     /// empty leaf below the root, no page reached twice, and the leaf links
     /// visiting every leaf from left to right.
-    pub fn check(&self, pool: &mut BufferPool) -> Result<TreeShape, BTreeError> {
+    pub fn check(&self, pool: &mut impl ReadPages) -> Result<TreeShape, BTreeError> {
         let mut walk = Walk::default();
         walk.visit(pool, self.root, None, None, 1)?;
         for pair in walk.leaves.windows(2) {
@@ -791,7 +796,7 @@ struct Walk {
 impl Walk {
     fn visit(
         &mut self,
-        pool: &mut BufferPool,
+        pool: &mut impl ReadPages,
         number: u64,
         low: Option<&[u8]>,
         high: Option<&[u8]>,
@@ -839,7 +844,10 @@ impl Walk {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::pager::Pager;
+    use crate::{
+        buffer_pool::{BufferPool, PagerReader, PagerWriter},
+        pager::Pager,
+    };
     use std::{
         fs,
         num::NonZeroUsize,
@@ -957,6 +965,35 @@ mod tests {
             cells: vec![],
         };
         assert!(reason(Node::decode(1, &childless.encode())).contains("no children"));
+    }
+
+    #[test]
+    fn a_tree_works_over_a_borrowed_pager() {
+        let temp = TempDir::new();
+        let path = temp.0.join("borrowed.db");
+        let mut pager = Pager::create(&path).unwrap();
+        pager.append_page(&[0; PAGE_SIZE]).unwrap();
+        let keys: Vec<Vec<u8>> = (0..2000u32).map(|n| n.to_be_bytes().to_vec()).collect();
+        let mut writer = PagerWriter::new(&mut pager);
+        let tree = BTree::create(&mut writer).unwrap();
+        for key in &keys {
+            tree.insert(&mut writer, key, b"v").unwrap();
+        }
+        tree.delete(&mut writer, &keys[7]).unwrap();
+        writer.flush().unwrap();
+        drop(pager);
+
+        let pager = Pager::open(&path).unwrap();
+        let mut reader = PagerReader::new(&pager);
+        let tree = BTree::open(&mut reader, tree.root()).unwrap();
+        assert!(tree.check(&mut reader).unwrap().height > 1);
+        let found = tree.entries(&mut reader).unwrap();
+        assert_eq!(found.len(), keys.len() - 1);
+        assert_eq!(tree.get(&mut reader, &keys[7]).unwrap(), None);
+        assert_eq!(
+            tree.get(&mut reader, &keys[8]).unwrap(),
+            Some(b"v".to_vec())
+        );
     }
 
     #[test]

@@ -125,6 +125,133 @@ impl BufferPool {
     }
 }
 
+/// Pages that can be read by number, such as the pages of a B-tree.
+pub trait ReadPages {
+    fn read_page(&mut self, number: u64) -> io::Result<&Page>;
+    fn page_count(&self) -> u64;
+}
+
+/// Pages that can also be changed and added to.
+pub trait Pages: ReadPages {
+    fn edit_page(&mut self, number: u64) -> io::Result<&mut Page>;
+    fn append_page(&mut self, page: &Page) -> io::Result<u64>;
+}
+
+impl ReadPages for BufferPool {
+    fn read_page(&mut self, number: u64) -> io::Result<&Page> {
+        BufferPool::read_page(self, number)
+    }
+
+    fn page_count(&self) -> u64 {
+        BufferPool::page_count(self)
+    }
+}
+
+impl Pages for BufferPool {
+    fn edit_page(&mut self, number: u64) -> io::Result<&mut Page> {
+        BufferPool::edit_page(self, number)
+    }
+
+    fn append_page(&mut self, page: &Page) -> io::Result<u64> {
+        BufferPool::append_page(self, page)
+    }
+}
+
+/// Reads pages from a shared pager and keeps each one after its first read.
+///
+/// This lets many readers walk a tree at once, each with its own reader, while
+/// the pager stays behind a shared reference.
+pub struct PagerReader<'a> {
+    pager: &'a Pager,
+    pages: BTreeMap<u64, Box<Page>>,
+}
+
+impl<'a> PagerReader<'a> {
+    pub fn new(pager: &'a Pager) -> Self {
+        Self {
+            pager,
+            pages: BTreeMap::new(),
+        }
+    }
+}
+
+impl ReadPages for PagerReader<'_> {
+    fn read_page(&mut self, number: u64) -> io::Result<&Page> {
+        if !self.pages.contains_key(&number) {
+            let mut page = Box::new([0; PAGE_SIZE]);
+            self.pager.read_page(number, &mut page)?;
+            self.pages.insert(number, page);
+        }
+        Ok(&self.pages[&number])
+    }
+
+    fn page_count(&self) -> u64 {
+        self.pager.page_count()
+    }
+}
+
+/// Holds changed pages in memory over a borrowed pager until [`flush`].
+///
+/// Nothing is evicted, so it suits one statement's worth of changes. Dropping
+/// it without a flush throws the changes away.
+///
+/// [`flush`]: PagerWriter::flush
+pub struct PagerWriter<'a> {
+    pager: &'a mut Pager,
+    pages: BTreeMap<u64, Frame>,
+}
+
+impl<'a> PagerWriter<'a> {
+    pub fn new(pager: &'a mut Pager) -> Self {
+        Self {
+            pager,
+            pages: BTreeMap::new(),
+        }
+    }
+
+    /// Write every changed page and sync the file.
+    pub fn flush(&mut self) -> io::Result<()> {
+        for (&number, frame) in &mut self.pages {
+            if frame.dirty {
+                self.pager.write_page(number, &frame.page)?;
+                frame.dirty = false;
+            }
+        }
+        self.pager.sync()
+    }
+
+    fn load(&mut self, number: u64) -> io::Result<&mut Frame> {
+        if !self.pages.contains_key(&number) {
+            let mut page = Box::new([0; PAGE_SIZE]);
+            self.pager.read_page(number, &mut page)?;
+            self.pages.insert(number, Frame { page, dirty: false });
+        }
+        Ok(self.pages.get_mut(&number).expect("page was just loaded"))
+    }
+}
+
+impl ReadPages for PagerWriter<'_> {
+    fn read_page(&mut self, number: u64) -> io::Result<&Page> {
+        Ok(&self.load(number)?.page)
+    }
+
+    fn page_count(&self) -> u64 {
+        self.pager.page_count()
+    }
+}
+
+impl Pages for PagerWriter<'_> {
+    fn edit_page(&mut self, number: u64) -> io::Result<&mut Page> {
+        let frame = self.load(number)?;
+        frame.dirty = true;
+        Ok(&mut frame.page)
+    }
+
+    fn append_page(&mut self, page: &Page) -> io::Result<u64> {
+        self.pager.append_page(page)
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;

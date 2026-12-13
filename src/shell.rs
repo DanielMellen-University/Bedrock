@@ -13,7 +13,7 @@ use std::{
 
 use crate::{
     ast::{Expr, Insert, Literal, Statement},
-    catalog::TableSchema,
+    catalog::{Catalog, TableSchema},
     engine::{Database, ExecResult, QueryResult},
     lexer::{TokenKind, lex},
     parser::parse_sql,
@@ -22,11 +22,12 @@ use crate::{
 
 const HELP: &str = "\
 Enter SQL statements ending with a semicolon. Supported statements:
-  CREATE TABLE, DROP TABLE, INSERT, SELECT ... WHERE, UPDATE, DELETE
+  CREATE TABLE, DROP TABLE, CREATE INDEX, DROP INDEX,
+  INSERT, SELECT ... WHERE, UPDATE, DELETE
 Shell commands:
   .help              Show this help
   .tables            List tables
-  .schema [TABLE]    Show CREATE TABLE for one table, or all tables
+  .schema [TABLE]    Show CREATE TABLE and CREATE INDEX for one table, or all
   .timer on|off      Print how long each statement takes
   .import FILE TABLE Import a CSV file with a header row into TABLE
   .quit              Leave the shell (.exit works too)
@@ -86,11 +87,11 @@ pub fn run(
                             writeln!(out, "(no tables)")?;
                         }
                         for table in tables {
-                            writeln!(out, "{}", schema_sql(table))?;
+                            write_schema(out, db.catalog(), table)?;
                         }
                     }
                     [name] => match db.catalog().table(name) {
-                        Some(table) => writeln!(out, "{}", schema_sql(table))?,
+                        Some(table) => write_schema(out, db.catalog(), table)?,
                         None => {
                             writeln!(err, "Error: no such table: {name}")?;
                             ok = false;
@@ -209,6 +210,22 @@ fn run_sql(
 
 fn elapsed(started: Instant) -> String {
     format!("Time: {:.3} ms", started.elapsed().as_secs_f64() * 1000.0)
+}
+
+/// Print the statements that rebuild a table and its indexes.
+fn write_schema(out: &mut impl Write, catalog: &Catalog, table: &TableSchema) -> io::Result<()> {
+    writeln!(out, "{}", schema_sql(table))?;
+    for index in catalog.indexes_for_table(&table.name) {
+        let unique = if index.unique { "UNIQUE " } else { "" };
+        writeln!(
+            out,
+            "CREATE {unique}INDEX {} ON {} ({});",
+            index.name,
+            index.table,
+            index.columns.join(", ")
+        )?;
+    }
+    Ok(())
 }
 
 /// The `CREATE TABLE` statement that rebuilds `table`, as `.schema` prints it.
@@ -447,6 +464,16 @@ pub fn format_result(result: &ExecResult) -> String {
             dropped: true,
         } => format!("Dropped table {name}"),
         ExecResult::DroppedTable { name, .. } => format!("No table {name} to drop"),
+        ExecResult::CreatedIndex {
+            name,
+            created: true,
+        } => format!("Created index {name}"),
+        ExecResult::CreatedIndex { name, .. } => format!("Index {name} already exists"),
+        ExecResult::DroppedIndex {
+            name,
+            dropped: true,
+        } => format!("Dropped index {name}"),
+        ExecResult::DroppedIndex { name, .. } => format!("No index {name} to drop"),
         ExecResult::Inserted(n) => format!("Inserted {}", count(*n)),
         ExecResult::Updated(n) => format!("Updated {}", count(*n)),
         ExecResult::Deleted(n) => format!("Deleted {}", count(*n)),
@@ -611,6 +638,36 @@ mod tests {
         let (ok, out, err) = session("SELECT 'a;\nb' AS s;\nSELECT 3 -- trailing;\n;", false);
         assert!(ok, "{err}");
         assert_eq!(out, "s\n----\na;\nb\n(1 row)\n3\n-\n3\n(1 row)\n");
+    }
+
+    #[test]
+    fn index_statements_print_results_and_show_in_schema() {
+        let (ok, out, err) = session(
+            "CREATE TABLE items (id INTEGER, name TEXT, price REAL);\n\
+             CREATE INDEX items_price ON items (price);\n\
+             CREATE UNIQUE INDEX items_name ON items (name, id);\n\
+             CREATE INDEX IF NOT EXISTS items_price ON items (id);\n\
+             .schema items\n\
+             DROP INDEX items_price;\n\
+             DROP INDEX IF EXISTS items_price;\n\
+             .schema\n",
+            false,
+        );
+        assert!(ok, "{err}");
+        assert_eq!(
+            out,
+            "Created table items\n\
+             Created index items_price\n\
+             Created index items_name\n\
+             Index items_price already exists\n\
+             CREATE TABLE items (id INTEGER, name TEXT, price REAL);\n\
+             CREATE INDEX items_price ON items (price);\n\
+             CREATE UNIQUE INDEX items_name ON items (name, id);\n\
+             Dropped index items_price\n\
+             No index items_price to drop\n\
+             CREATE TABLE items (id INTEGER, name TEXT, price REAL);\n\
+             CREATE UNIQUE INDEX items_name ON items (name, id);\n"
+        );
     }
 
     #[test]
