@@ -474,6 +474,24 @@ impl<L: LogIo> Wal<L> {
         self.discarded_tail_len
     }
 
+    /// Current size of the log in bytes, header included.
+    pub fn byte_len(&self) -> u64 {
+        self.end
+    }
+
+    /// Drop every record, keeping only the header, and sync.
+    ///
+    /// The next record gets LSN 1 again. Only call this once every page the
+    /// log describes is durable in the database file, as a checkpoint does.
+    pub fn reset(&mut self) -> io::Result<()> {
+        self.log.set_len(HEADER_LEN as u64)?;
+        self.log.sync()?;
+        self.end = HEADER_LEN as u64;
+        self.last_lsn = 0;
+        self.flushed_lsn = 0;
+        Ok(())
+    }
+
     /// Read every record from the start of the log, checking each checksum.
     pub fn read_all(&mut self) -> io::Result<Vec<LogRecord>> {
         let body = read_body(&mut self.log, self.end)?;
@@ -927,6 +945,28 @@ mod tests {
         assert_eq!((wal.last_lsn(), wal.flushed_lsn()), (2, 0));
         wal.sync().unwrap();
         assert_eq!((wal.last_lsn(), wal.flushed_lsn()), (2, 2));
+    }
+
+    #[test]
+    fn reset_keeps_the_header_and_restarts_lsns() {
+        let temp = TempDir::new();
+        let mut wal = Wal::create(temp.log()).unwrap();
+        commit_batch(&mut wal, 1, 3);
+        wal.sync().unwrap();
+        assert!(wal.byte_len() > HEADER_LEN as u64);
+        wal.reset().unwrap();
+        assert_eq!(wal.byte_len(), HEADER_LEN as u64);
+        assert_eq!((wal.last_lsn(), wal.flushed_lsn()), (0, 0));
+        assert_eq!(fs::metadata(temp.log()).unwrap().len(), HEADER_LEN as u64);
+        assert!(wal.read_all().unwrap().is_empty());
+        let lsn = wal.append(&Record::Begin { tx_id: 9 }).unwrap();
+        assert_eq!(lsn, 1);
+        wal.sync().unwrap();
+        drop(wal);
+        let mut reopened = Wal::open(temp.log()).unwrap();
+        let records = reopened.read_all().unwrap();
+        assert_eq!(records.len(), 1);
+        assert_eq!(records[0].record, Record::Begin { tx_id: 9 });
     }
 
     #[test]
