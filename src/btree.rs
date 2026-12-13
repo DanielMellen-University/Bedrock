@@ -1307,4 +1307,168 @@ mod tests {
         ));
         BTree::open(&mut pool, tree.root()).unwrap();
     }
+
+    /// A key that sorts by `n` and, with [`small_value`], makes every leaf
+    /// and internal cell a quarter of a node. A node then holds four cells
+    /// and is under half full with one.
+    fn long_key(n: u16) -> Vec<u8> {
+        let mut key = vec![0; MAX_KEY_LEN];
+        key[..2].copy_from_slice(&n.to_be_bytes());
+        key
+    }
+
+    fn small_value(n: u16) -> Vec<u8> {
+        vec![n as u8; MAX_ENTRY_LEN - MAX_KEY_LEN]
+    }
+
+    fn number(key: &[u8]) -> u16 {
+        u16::from_be_bytes([key[0], key[1]])
+    }
+
+    /// The shape of a node for [`build`]: a leaf of long keys, or an internal
+    /// node over children.
+    enum Spec {
+        Leaf(Vec<u16>),
+        Inner(Vec<Spec>),
+    }
+
+    /// Write a tree of an exact shape straight to pages. The root is an
+    /// internal node over `children`.
+    fn build(pool: &mut BufferPool, children: Vec<Spec>) -> BTree {
+        let tree = BTree::create(pool).unwrap();
+        let mut leaves = Vec::new();
+        let (_, root) = build_inner(pool, children, &mut leaves);
+        write_node(pool, tree.root(), &root).unwrap();
+        for i in 0..leaves.len() {
+            let next = leaves.get(i + 1).map_or(NO_PAGE, |(page, _)| *page);
+            let (page, entries) = leaves[i].clone();
+            write_node(pool, page, &Node::Leaf { entries, next }).unwrap();
+        }
+        tree.check(pool).unwrap();
+        tree
+    }
+
+    fn build_inner(
+        pool: &mut BufferPool,
+        children: Vec<Spec>,
+        leaves: &mut Vec<(u64, Vec<Entry>)>,
+    ) -> (Vec<u8>, Node) {
+        let mut built: Vec<(Vec<u8>, u64)> = Vec::new();
+        for child in children {
+            let (low, node) = match child {
+                Spec::Leaf(keys) => {
+                    let entries: Vec<Entry> = keys
+                        .iter()
+                        .map(|&n| (long_key(n), small_value(n)))
+                        .collect();
+                    (
+                        entries[0].0.clone(),
+                        Node::Leaf {
+                            entries,
+                            next: NO_PAGE,
+                        },
+                    )
+                }
+                Spec::Inner(children) => build_inner(pool, children, leaves),
+            };
+            let page = pool.append_page(&node.encode()).unwrap();
+            if let Node::Leaf { entries, .. } = node {
+                leaves.push((page, entries));
+            }
+            built.push((low, page));
+        }
+        let (low, first) = built.remove(0);
+        (
+            low,
+            Node::Internal {
+                first,
+                cells: built,
+            },
+        )
+    }
+
+    /// The child pages of an internal node and the numbers of its keys.
+    fn inner(pool: &mut BufferPool, page: u64) -> (Vec<u64>, Vec<u16>) {
+        let Node::Internal { first, cells } = read_node(pool, page).unwrap() else {
+            panic!("page {page} should be internal");
+        };
+        let mut children = vec![first];
+        children.extend(cells.iter().map(|(_, child)| *child));
+        (children, cells.iter().map(|(key, _)| number(key)).collect())
+    }
+
+    /// The key numbers in a leaf and its link.
+    fn leaf_keys(pool: &mut BufferPool, page: u64) -> (Vec<u16>, u64) {
+        let Node::Leaf { entries, next } = read_node(pool, page).unwrap() else {
+            panic!("page {page} should be a leaf");
+        };
+        (entries.iter().map(|(key, _)| number(key)).collect(), next)
+    }
+
+    fn delete_long(pool: &mut BufferPool, tree: BTree, n: u16) {
+        assert_eq!(
+            tree.delete(pool, &long_key(n)).unwrap(),
+            Some(small_value(n))
+        );
+        tree.check(pool).unwrap();
+        assert_eq!(tree.get(pool, &long_key(n)).unwrap(), None);
+    }
+
+    #[test]
+    fn an_underfull_leaf_borrows_from_its_left_sibling() {
+        let temp = TempDir::new();
+        let mut pool = temp.pool();
+        let tree = build(
+            &mut pool,
+            vec![Spec::Leaf(vec![0, 1, 2, 3]), Spec::Leaf(vec![10, 11])],
+        );
+        let (pages, _) = inner(&mut pool, tree.root());
+        delete_long(&mut pool, tree, 11);
+        assert_eq!(inner(&mut pool, tree.root()), (pages.clone(), vec![2]));
+        assert_eq!(leaf_keys(&mut pool, pages[0]), (vec![0, 1], pages[1]));
+        assert_eq!(leaf_keys(&mut pool, pages[1]), (vec![2, 3, 10], NO_PAGE));
+    }
+
+    #[test]
+    fn an_underfull_first_leaf_borrows_from_its_right_sibling() {
+        let temp = TempDir::new();
+        let mut pool = temp.pool();
+        let tree = build(
+            &mut pool,
+            vec![Spec::Leaf(vec![0, 1]), Spec::Leaf(vec![10, 11, 12, 13])],
+        );
+        let (pages, _) = inner(&mut pool, tree.root());
+        delete_long(&mut pool, tree, 0);
+        assert_eq!(inner(&mut pool, tree.root()), (pages.clone(), vec![11]));
+        assert_eq!(leaf_keys(&mut pool, pages[0]), (vec![1, 10], pages[1]));
+        assert_eq!(leaf_keys(&mut pool, pages[1]), (vec![11, 12, 13], NO_PAGE));
+    }
+
+    #[test]
+    fn an_underfull_internal_node_borrows_through_the_root() {
+        let temp = TempDir::new();
+        let mut pool = temp.pool();
+        let tree = build(
+            &mut pool,
+            vec![
+                Spec::Inner(
+                    [0, 10, 20, 30, 40]
+                        .map(|n| Spec::Leaf(vec![n, n + 1]))
+                        .into(),
+                ),
+                Spec::Inner([100, 110].map(|n| Spec::Leaf(vec![n, n + 1])).into()),
+            ],
+        );
+        let (halves, _) = inner(&mut pool, tree.root());
+        let (left_leaves, _) = inner(&mut pool, halves[0]);
+        // The leaf merge empties the right node, which then takes two
+        // children from the left one; 30 moves up to the root.
+        delete_long(&mut pool, tree, 111);
+        assert_eq!(inner(&mut pool, tree.root()), (halves.clone(), vec![30]));
+        assert_eq!(inner(&mut pool, halves[0]).1, [10, 20]);
+        let (right_leaves, right_keys) = inner(&mut pool, halves[1]);
+        assert_eq!(right_keys, [40, 100]);
+        assert_eq!(right_leaves[..2], left_leaves[3..]);
+        assert_eq!(tree.check(&mut pool).unwrap().height, 3);
+    }
 }
