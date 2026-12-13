@@ -1534,4 +1534,124 @@ mod tests {
         assert_eq!(leaf_keys(&mut pool, pages[0]), (vec![0, 1], pages[1]));
         assert_eq!(leaf_keys(&mut pool, pages[1]), (vec![10, 11], NO_PAGE));
     }
+
+    #[test]
+    fn internal_merges_cascade_and_the_root_collapses_in_place() {
+        let temp = TempDir::new();
+        let mut pool = temp.pool();
+        let tree = build(
+            &mut pool,
+            vec![
+                Spec::Inner(vec![Spec::Leaf(vec![0, 1]), Spec::Leaf(vec![10, 11])]),
+                Spec::Inner(vec![Spec::Leaf(vec![20, 21]), Spec::Leaf(vec![30, 31])]),
+            ],
+        );
+        let (halves, _) = inner(&mut pool, tree.root());
+        let (left_leaves, _) = inner(&mut pool, halves[0]);
+        let (right_leaves, _) = inner(&mut pool, halves[1]);
+        delete_long(&mut pool, tree, 31);
+        // Leaves 20 and 30 merged, the two internal nodes merged, and the
+        // root took the merged node's contents.
+        assert_eq!(tree.check(&mut pool).unwrap().height, 2);
+        assert_eq!(
+            inner(&mut pool, tree.root()),
+            (
+                vec![left_leaves[0], left_leaves[1], right_leaves[0]],
+                vec![10, 20]
+            )
+        );
+        for page in [halves[0], halves[1], right_leaves[1]] {
+            assert!(is_freed(&mut pool, page), "page {page}");
+        }
+        for n in [0, 1, 10, 11, 20] {
+            delete_long(&mut pool, tree, n);
+        }
+        assert_eq!(
+            tree.check(&mut pool).unwrap(),
+            TreeShape {
+                height: 1,
+                internal_pages: 0,
+                leaf_pages: 1,
+                entries: 2
+            }
+        );
+        assert_eq!(leaf_keys(&mut pool, tree.root()), (vec![21, 30], NO_PAGE));
+    }
+
+    #[test]
+    fn deleting_shrinks_a_four_level_tree_to_one_leaf() {
+        let temp = TempDir::new();
+        let mut pool = temp.pool();
+        let tree = BTree::create(&mut pool).unwrap();
+        for n in 0..150 {
+            tree.insert(&mut pool, &long_key(n), &small_value(n))
+                .unwrap();
+        }
+        let mut height = tree.check(&mut pool).unwrap().height;
+        assert!(height >= 4, "height {height}");
+        let mut seen = vec![height];
+        // Delete from the middle outward so both sides shrink.
+        let mut order: Vec<u16> = (0..150).collect();
+        order.sort_by_key(|&n| (n as i32 - 75).abs());
+        for (done, &n) in order.iter().enumerate() {
+            delete_long(&mut pool, tree, n);
+            let shape = tree.check(&mut pool).unwrap();
+            assert!(shape.height <= height, "the tree grew while deleting");
+            assert_eq!(shape.entries, 149 - done);
+            if shape.height < height {
+                height = shape.height;
+                seen.push(height);
+            }
+        }
+        assert_eq!(seen.last(), Some(&1));
+        assert!(seen.len() >= 4, "{seen:?}");
+        for n in 0..150 {
+            assert_eq!(tree.get(&mut pool, &long_key(n)).unwrap(), None);
+        }
+    }
+
+    #[test]
+    fn even_cut_keeps_both_halves_within_a_page() {
+        let mut seed = 0x9e37_79b9_7f4a_7c15u64;
+        let mut next = |below: usize| {
+            seed ^= seed << 13;
+            seed ^= seed >> 7;
+            seed ^= seed << 17;
+            (seed % below as u64) as usize
+        };
+        for case in 0..4000 {
+            let internal = case % 2 == 1;
+            // An underfull node, a sibling that fit, and for internal nodes
+            // the separator that comes down between them.
+            let fill = |limit: usize, next: &mut dyn FnMut(usize) -> usize| {
+                let mut lens = Vec::new();
+                let mut total = 0;
+                loop {
+                    let len = 4 + next(MAX_CELL_LEN - 3);
+                    if total + len > limit {
+                        return lens;
+                    }
+                    lens.push(len);
+                    total += len;
+                }
+            };
+            let mut lens = fill(BODY_MAX / 2 - 1, &mut next);
+            if internal {
+                lens.push(10 + next(MAX_KEY_LEN + 1));
+            }
+            lens.extend(fill(BODY_MAX, &mut next));
+            let total: usize = lens.iter().sum();
+            if total <= BODY_MAX {
+                continue;
+            }
+            let at = even_cut(&lens, internal);
+            let left: usize = lens[..at].iter().sum();
+            let right: usize = lens[at + usize::from(internal)..].iter().sum();
+            assert!(
+                at >= 1 && at + usize::from(internal) < lens.len(),
+                "{lens:?}"
+            );
+            assert!(left <= BODY_MAX && right <= BODY_MAX, "{lens:?}");
+        }
+    }
 }
