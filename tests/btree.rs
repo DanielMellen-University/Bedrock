@@ -346,3 +346,116 @@ fn ranges_match_the_reference_map() {
         assert_eq!(tree.range(&mut pool, start, end).unwrap(), expected);
     }
 }
+
+fn shuffled(mut keys: Vec<Vec<u8>>, rng: &mut Rng) -> Vec<Vec<u8>> {
+    for i in (1..keys.len()).rev() {
+        keys.swap(i, (rng.next() % (i as u64 + 1)) as usize);
+    }
+    keys
+}
+
+/// Delete `keys` in order, checking the tree after every delete and
+/// comparing every entry with the oracle now and then.
+fn delete_and_verify(pool: &mut BufferPool, tree: BTree, oracle: &mut Oracle, keys: &[Vec<u8>]) {
+    for (i, key) in keys.iter().enumerate() {
+        assert_eq!(tree.delete(pool, key).unwrap(), oracle.remove(key));
+        assert_eq!(tree.check(pool).unwrap().entries, oracle.len());
+        assert_eq!(tree.get(pool, key).unwrap(), None);
+        if i % 1000 == 0 {
+            verify(pool, tree, oracle);
+        }
+    }
+    verify(pool, tree, oracle);
+}
+
+fn empty_shape(pool: &mut BufferPool, tree: BTree) {
+    let shape = tree.check(pool).unwrap();
+    assert_eq!((shape.height, shape.leaf_pages, shape.entries), (1, 1, 0));
+}
+
+#[test]
+fn deleting_half_of_ten_thousand_random_keys_keeps_the_rest_findable() {
+    let temp = TempDir::new();
+    let mut pool = temp.create(64);
+    let mut rng = Rng(0x5eed_d00d);
+    let keys = numbered((0..10_000).map(|_| rng.next()));
+    let (tree, mut oracle) = insert_and_verify(&mut pool, &keys);
+    let before = tree.check(&mut pool).unwrap();
+    let (gone, kept): (Vec<_>, Vec<_>) = keys
+        .iter()
+        .cloned()
+        .enumerate()
+        .partition(|(i, _)| i % 2 == 0);
+    let gone = shuffled(gone.into_iter().map(|(_, k)| k).collect(), &mut rng);
+    delete_and_verify(&mut pool, tree, &mut oracle, &gone);
+    assert_eq!(oracle.len(), 5000);
+    for key in &gone {
+        assert_eq!(tree.get(&mut pool, key).unwrap(), None);
+    }
+    let after = tree.check(&mut pool).unwrap();
+    assert!(
+        after.height >= 2 && after.leaf_pages < before.leaf_pages,
+        "{after:?}"
+    );
+
+    let rest = shuffled(kept.into_iter().map(|(_, k)| k).collect(), &mut rng);
+    delete_and_verify(&mut pool, tree, &mut oracle, &rest);
+    empty_shape(&mut pool, tree);
+    verify(&mut pool, tree, &Oracle::new());
+}
+
+#[test]
+fn sequential_deletes_empty_the_tree_from_the_left() {
+    let temp = TempDir::new();
+    let mut pool = temp.create(64);
+    let keys = numbered(0..8000);
+    let (tree, mut oracle) = insert_and_verify(&mut pool, &keys);
+    delete_and_verify(&mut pool, tree, &mut oracle, &keys[..4000]);
+    assert!(tree.check(&mut pool).unwrap().height >= 2);
+    delete_and_verify(&mut pool, tree, &mut oracle, &keys[4000..]);
+    empty_shape(&mut pool, tree);
+}
+
+#[test]
+fn reverse_deletes_empty_the_tree_from_the_right() {
+    let temp = TempDir::new();
+    let mut pool = temp.create(64);
+    let keys = numbered(0..8000);
+    let (tree, mut oracle) = insert_and_verify(&mut pool, &keys);
+    let reversed: Vec<Vec<u8>> = keys.into_iter().rev().collect();
+    delete_and_verify(&mut pool, tree, &mut oracle, &reversed[..4000]);
+    assert!(tree.check(&mut pool).unwrap().height >= 2);
+    delete_and_verify(&mut pool, tree, &mut oracle, &reversed[4000..]);
+    empty_shape(&mut pool, tree);
+}
+
+#[test]
+fn deleting_long_keys_shrinks_a_tall_tree_level_by_level() {
+    let temp = TempDir::new();
+    let mut pool = temp.create(64);
+    let mut rng = Rng(11);
+    let keys: Vec<Vec<u8>> = (0..3000)
+        .map(|_| {
+            let n = rng.next();
+            let mut key = n.to_be_bytes().to_vec();
+            key.resize(300, (n >> 56) as u8);
+            key
+        })
+        .collect();
+    let (tree, mut oracle) = insert_and_verify(&mut pool, &keys);
+    let mut height = tree.check(&mut pool).unwrap().height;
+    assert!(height >= 4);
+    let mut heights = vec![height];
+    for key in shuffled(keys, &mut rng) {
+        assert_eq!(tree.delete(&mut pool, &key).unwrap(), oracle.remove(&key));
+        let shape = tree.check(&mut pool).unwrap();
+        assert_eq!(shape.entries, oracle.len());
+        assert!(shape.height <= height);
+        if shape.height < height {
+            height = shape.height;
+            heights.push(height);
+        }
+    }
+    assert_eq!(heights.last(), Some(&1), "{heights:?}");
+    empty_shape(&mut pool, tree);
+}
