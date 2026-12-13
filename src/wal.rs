@@ -32,7 +32,10 @@ use std::{
     path::Path,
 };
 
-use crate::pager::{PAGE_SIZE, Pager};
+use crate::{
+    pager::{PAGE_SIZE, Pager},
+    recovery::{self, CheckpointReport},
+};
 
 const CRC_TABLE: [u32; 256] = crc_table();
 
@@ -556,6 +559,8 @@ pub struct WalPager<S: PageStore = Pager, L: LogIo = File> {
     active: BTreeSet<u64>,
     /// Latest logged image of each page that has not reached the store yet.
     unwritten: BTreeMap<u64, (Lsn, Box<Page>)>,
+    /// Log size in bytes at which finishing a transaction checkpoints.
+    checkpoint_threshold: Option<u64>,
 }
 
 impl<S: PageStore, L: LogIo> WalPager<S, L> {
@@ -565,6 +570,7 @@ impl<S: PageStore, L: LogIo> WalPager<S, L> {
             wal,
             active: BTreeSet::new(),
             unwritten: BTreeMap::new(),
+            checkpoint_threshold: None,
         }
     }
 
@@ -597,7 +603,47 @@ impl<S: PageStore, L: LogIo> WalPager<S, L> {
         let lsn = self.wal.append(&record)?;
         self.active.remove(&record.tx_id());
         self.wal.sync()?;
+        let due = self
+            .checkpoint_threshold
+            .is_some_and(|limit| self.wal.byte_len() >= limit);
+        if due && self.active.is_empty() {
+            self.checkpoint()?;
+        }
         Ok(lsn)
+    }
+
+    /// Copy every logged change into the store, sync it and trim the log.
+    ///
+    /// Committed changes are written, including ones whose page was never
+    /// passed to `WalPager::write_page`, and changes of aborted
+    /// transactions are undone. Afterwards the store alone holds every
+    /// committed change and the log is back to its header, with LSNs
+    /// starting from 1 again.
+    ///
+    /// Fails with `InvalidInput` while any transaction is active, because its
+    /// undo images live only in the log.
+    pub fn checkpoint(&mut self) -> io::Result<CheckpointReport> {
+        if !self.active.is_empty() {
+            return Err(invalid_input("a transaction is still active"));
+        }
+        let report = recovery::checkpoint(&mut self.store, &mut self.wal)?;
+        self.unwritten.clear();
+        Ok(report)
+    }
+
+    /// Checkpoint automatically once the log reaches `bytes`.
+    ///
+    /// The check runs after each `commit` or `abort` that leaves no
+    /// transaction active. `None`, the default, turns it off. When an
+    /// automatic checkpoint fails, `commit` or `abort` returns its error, but
+    /// the transaction itself has already finished and its record is durable.
+    pub fn set_checkpoint_threshold(&mut self, bytes: Option<u64>) {
+        self.checkpoint_threshold = bytes;
+    }
+
+    /// The log size that triggers an automatic checkpoint, if any.
+    pub fn checkpoint_threshold(&self) -> Option<u64> {
+        self.checkpoint_threshold
     }
 
     /// Append a page change to the log and return its LSN.
@@ -1235,5 +1281,67 @@ mod tests {
         assert!(db.log_page_write(1, 1, &page, &page).is_err());
         assert!(db.log_page_write(1, u64::MAX, &page, &page).is_err());
         assert_eq!(db.wal().read_all().unwrap().len(), 1);
+    }
+
+    #[test]
+    fn checkpoint_writes_logged_pages_and_trims_the_log() {
+        let temp = TempDir::new();
+        let mut wp = open_db(&temp, 2);
+        wp.begin(1).unwrap();
+        wp.log_page_write(1, 0, &[0; PAGE_SIZE], &sample_page(4))
+            .unwrap();
+        wp.commit(1).unwrap();
+        assert!(wp.wal().byte_len() > HEADER_LEN as u64);
+        let report = wp.checkpoint().unwrap();
+        assert_eq!(report.pages_redone, 1);
+        assert_eq!(report.log_bytes_after, HEADER_LEN as u64);
+        assert_eq!(fs::metadata(temp.log()).unwrap().len(), HEADER_LEN as u64);
+        let mut page = [0; PAGE_SIZE];
+        wp.store().read_page(0, &mut page).unwrap();
+        assert_eq!(page, *sample_page(4));
+        let error = wp.write_page(0, &sample_page(4)).unwrap_err();
+        assert_eq!(error.kind(), io::ErrorKind::InvalidInput);
+    }
+
+    #[test]
+    fn checkpoint_waits_for_active_transactions() {
+        let temp = TempDir::new();
+        let mut wp = open_db(&temp, 1);
+        wp.begin(1).unwrap();
+        let before = wp.wal().byte_len();
+        let error = wp.checkpoint().unwrap_err();
+        assert_eq!(error.kind(), io::ErrorKind::InvalidInput);
+        assert_eq!(wp.wal().byte_len(), before);
+        wp.abort(1).unwrap();
+        wp.checkpoint().unwrap();
+        assert_eq!(wp.wal().byte_len(), HEADER_LEN as u64);
+    }
+
+    #[test]
+    fn threshold_checkpoints_once_the_log_is_big_enough() {
+        let temp = TempDir::new();
+        let mut wp = open_db(&temp, 2);
+        let limit = 3 * PAGE_WRITE_LEN as u64;
+        wp.set_checkpoint_threshold(Some(limit));
+        assert_eq!(wp.checkpoint_threshold(), Some(limit));
+        let mut current = *sample_page(1);
+        let mut checkpoints = 0;
+        for tx_id in 1..=10 {
+            let next = *sample_page(tx_id as u8 + 10);
+            wp.begin(tx_id).unwrap();
+            wp.log_page_write(tx_id, 1, &current, &next).unwrap();
+            let size = wp.wal().byte_len();
+            wp.commit(tx_id).unwrap();
+            if wp.wal().byte_len() < size {
+                checkpoints += 1;
+            }
+            assert!(wp.wal().byte_len() < limit);
+            current = next;
+        }
+        assert!(checkpoints >= 2);
+        wp.checkpoint().unwrap();
+        let mut page = [0; PAGE_SIZE];
+        wp.store().read_page(1, &mut page).unwrap();
+        assert_eq!(page, current);
     }
 }
