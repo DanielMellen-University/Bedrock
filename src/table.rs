@@ -8,12 +8,16 @@
 //! payload is the rows back to back, each a `u16` length and then the bytes
 //! from [`encode_row`].
 //!
-//! This is a heap: rows stay in insertion order and every lookup scans the
-//! chain. When a rewrite needs fewer pages, the extra pages stay in the chain
+//! This is a heap: rows stay in insertion order and a full read scans the
+//! chain. A [`RowId`] names one row's page and slot, so an index can read a
+//! row without walking the chain. When a rewrite needs fewer pages, the extra pages stay in the chain
 //! with no rows, so no page is lost. Pages are written straight to the pager
 //! and synced; they do not go through the write-ahead log yet.
 
-use std::{collections::HashSet, fmt, io};
+use std::{
+    collections::{HashMap, HashSet, hash_map::Entry},
+    fmt, io,
+};
 
 use crate::{
     pager::{PAGE_SIZE, Pager},
@@ -30,6 +34,15 @@ pub const MAX_ROW_LEN: usize = PAYLOAD_MAX - 2;
 
 /// One row: a value for each column, in column order.
 pub type Row = Vec<Value>;
+
+/// Where a row is stored: its page and its position on that page.
+///
+/// A row keeps its id until the table is rewritten, which may move it.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash)]
+pub struct RowId {
+    pub page: u64,
+    pub slot: u16,
+}
 
 /// Why a table storage operation failed.
 #[derive(Debug)]
@@ -221,12 +234,55 @@ pub fn scan(pager: &Pager, root: u64) -> Result<Vec<Row>, TableError> {
     Ok(rows)
 }
 
+/// Read every row of the table in storage order, each with its id.
+pub fn scan_ids(pager: &Pager, root: u64) -> Result<Vec<(RowId, Row)>, TableError> {
+    let mut rows = Vec::new();
+    for (page, contents) in read_chain(pager, root)? {
+        for (slot, bytes) in contents.rows.iter().enumerate() {
+            let id = RowId {
+                page,
+                slot: slot as u16,
+            };
+            rows.push((id, decode_row(bytes)?));
+        }
+    }
+    Ok(rows)
+}
+
+/// Read the rows with the given ids, in the order given.
+///
+/// Only the pages those rows are on are read, each one once. An id that
+/// names a page that is not a table page, or a slot past the page's last
+/// row, is an error.
+pub fn fetch(pager: &Pager, ids: &[RowId]) -> Result<Vec<Row>, TableError> {
+    let mut pages: HashMap<u64, RowPage> = HashMap::new();
+    let mut rows = Vec::with_capacity(ids.len());
+    let mut buf = [0; PAGE_SIZE];
+    for id in ids {
+        let page = match pages.entry(id.page) {
+            Entry::Occupied(entry) => entry.into_mut(),
+            Entry::Vacant(entry) => {
+                if id.page == 0 || id.page >= pager.page_count() {
+                    return corrupt("row id leaves the file");
+                }
+                pager.read_page(id.page, &mut buf)?;
+                entry.insert(parse_page(&buf)?)
+            }
+        };
+        let Some(bytes) = page.rows.get(usize::from(id.slot)) else {
+            return corrupt("row id names a missing row");
+        };
+        rows.push(decode_row(bytes)?);
+    }
+    Ok(rows)
+}
+
 /// Add rows to the end of the table.
 ///
 /// Rows go on the last page while they fit, then on new pages. New pages are
 /// written before the page that links to them, so the chain never points at
-/// a page that was not written.
-pub fn insert(pager: &mut Pager, root: u64, rows: &[Row]) -> Result<(), TableError> {
+/// a page that was not written. Returns the id of each new row, in order.
+pub fn insert(pager: &mut Pager, root: u64, rows: &[Row]) -> Result<Vec<RowId>, TableError> {
     let encoded = rows
         .iter()
         .map(|row| encode(row))
@@ -235,28 +291,51 @@ pub fn insert(pager: &mut Pager, root: u64, rows: &[Row]) -> Result<(), TableErr
         .pop()
         .expect("a chain has at least one page");
     let mut last_rows = last.rows;
+    let mut ids = Vec::with_capacity(rows.len());
     let mut rest = Vec::new();
     for row in encoded {
         if rest.is_empty() && payload_len(&last_rows) + 2 + row.len() <= PAYLOAD_MAX {
+            ids.push(RowId {
+                page: last_number,
+                slot: last_rows.len() as u16,
+            });
             last_rows.push(row);
         } else {
             rest.push(row);
         }
     }
+    let chunks = pack(rest);
+    let mut numbers = vec![0; chunks.len()];
     let mut next = 0;
-    for chunk in pack(rest).iter().rev() {
+    for (i, chunk) in chunks.iter().enumerate().rev() {
         next = pager.append_page(&build_page(next, chunk))?;
+        numbers[i] = next;
     }
+    ids.extend(chunk_ids(&chunks, &numbers));
     pager.write_page(last_number, &build_page(next, &last_rows))?;
     pager.sync()?;
-    Ok(())
+    Ok(ids)
+}
+
+/// The id of each row in page payloads stored on the matching pages.
+fn chunk_ids<'a>(
+    chunks: &'a [Vec<Vec<u8>>],
+    numbers: &'a [u64],
+) -> impl Iterator<Item = RowId> + 'a {
+    chunks.iter().zip(numbers).flat_map(|(chunk, &page)| {
+        (0..chunk.len()).map(move |slot| RowId {
+            page,
+            slot: slot as u16,
+        })
+    })
 }
 
 /// Replace every row of the table with `rows`, in order.
 ///
 /// Pages already in the chain are reused and more are appended when needed.
 /// The tail is written first, so the root never points at an unwritten page.
-pub fn rewrite(pager: &mut Pager, root: u64, rows: &[Row]) -> Result<(), TableError> {
+/// Returns the new id of each row, in order.
+pub fn rewrite(pager: &mut Pager, root: u64, rows: &[Row]) -> Result<Vec<RowId>, TableError> {
     let encoded = rows
         .iter()
         .map(|row| encode(row))
@@ -275,7 +354,7 @@ pub fn rewrite(pager: &mut Pager, root: u64, rows: &[Row]) -> Result<(), TableEr
         pager.write_page(number, &build_page(next, payload))?;
     }
     pager.sync()?;
-    Ok(())
+    Ok(chunk_ids(&chunks, &numbers).collect())
 }
 
 /// The page numbers of a table's chain, in order.
@@ -379,6 +458,62 @@ mod tests {
         assert_eq!(scan(&pager, root).unwrap(), rows);
         rewrite(&mut pager, root, &[]).unwrap();
         assert!(scan(&pager, root).unwrap().is_empty());
+    }
+
+    #[test]
+    fn row_ids_from_writes_match_scans_and_fetch_their_rows() {
+        let temp = TempDir::new();
+        let mut pager = pager(&temp);
+        let root = create(&mut pager).unwrap();
+        let rows: Vec<Row> = (0..700).map(|i| row(i, "a fairly long name")).collect();
+        let mut ids = Vec::new();
+        for chunk in rows.chunks(90) {
+            ids.extend(insert(&mut pager, root, chunk).unwrap());
+        }
+        let scanned = scan_ids(&pager, root).unwrap();
+        assert_eq!(scanned.iter().map(|(id, _)| *id).collect::<Vec<_>>(), ids);
+        assert_eq!(
+            scanned.into_iter().map(|(_, row)| row).collect::<Vec<_>>(),
+            rows
+        );
+        let picked = [ids[650], ids[3], ids[400], ids[3]];
+        assert_eq!(
+            fetch(&pager, &picked).unwrap(),
+            vec![
+                rows[650].clone(),
+                rows[3].clone(),
+                rows[400].clone(),
+                rows[3].clone()
+            ]
+        );
+
+        let kept: Vec<Row> = rows.iter().step_by(3).cloned().collect();
+        let ids = rewrite(&mut pager, root, &kept).unwrap();
+        assert_eq!(fetch(&pager, &ids).unwrap(), kept);
+        let scanned: Vec<RowId> = scan_ids(&pager, root)
+            .unwrap()
+            .into_iter()
+            .map(|(id, _)| id)
+            .collect();
+        assert_eq!(scanned, ids);
+    }
+
+    #[test]
+    fn fetch_rejects_ids_that_name_no_row() {
+        let temp = TempDir::new();
+        let mut pager = pager(&temp);
+        let root = create(&mut pager).unwrap();
+        insert(&mut pager, root, &[row(1, "ada")]).unwrap();
+        for id in [
+            RowId {
+                page: root,
+                slot: 1,
+            },
+            RowId { page: 0, slot: 0 },
+            RowId { page: 99, slot: 0 },
+        ] {
+            assert!(matches!(fetch(&pager, &[id]), Err(TableError::Corrupt(_))));
+        }
     }
 
     #[test]
