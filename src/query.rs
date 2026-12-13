@@ -1,6 +1,7 @@
-//! SELECT execution over the rows of one table.
+//! SELECT execution over the rows a query reads.
 //!
-//! A query runs as a short pipeline: the source rows, then the rows the
+//! A query runs as a short pipeline: the source rows (one table, or several
+//! joined by [`crate::join`]), then the rows the
 //! `WHERE` clause accepts, then the select list computed for each of them.
 //! Rows are sorted as they are projected, and `OFFSET` and `LIMIT` then cut
 //! the sorted rows.
@@ -37,16 +38,30 @@ impl Source {
     }
 }
 
-/// Refuse clauses that parse but do not run yet, before any rows are read.
+/// Refuse queries that cannot run, before any rows are read: clauses that
+/// parse but do not run yet, a join with no `FROM` table, and two tables
+/// under one name.
 pub fn check_supported(select: &Select) -> Result<(), EngineError> {
-    let clause = if !select.joins.is_empty() {
-        "JOIN"
-    } else if select.distinct {
-        "SELECT DISTINCT"
-    } else {
-        return Ok(());
+    if select.distinct {
+        return Err(EngineError::Unsupported("SELECT DISTINCT".to_string()));
+    }
+    let Some(from) = &select.from else {
+        if select.joins.is_empty() {
+            return Ok(());
+        }
+        return Err(EngineError::Invalid("JOIN needs a FROM table".into()));
     };
-    Err(EngineError::Unsupported(clause.to_string()))
+    let mut names: Vec<&str> = vec![from.effective_name()];
+    for join in &select.joins {
+        let name = join.table.effective_name();
+        if names.iter().any(|seen| seen.eq_ignore_ascii_case(name)) {
+            return Err(EngineError::Invalid(format!(
+                "table name {name} is used more than once; give one an alias"
+            )));
+        }
+        names.push(name);
+    }
+    Ok(())
 }
 
 /// Evaluate an expression once against a row of `NULL`s, so that unknown
