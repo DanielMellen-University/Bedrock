@@ -1,23 +1,27 @@
 //! The database engine: runs SQL statements against tables stored in one file.
 //!
 //! A [`Database`] owns the file's pager and catalog. Table rows live in page
-//! chains from [`crate::table`]. Every statement writes straight to the file
+//! chains from [`crate::table`]. Each secondary index is a B-tree from
+//! [`crate::index`] kept in step with its table by every write, and a
+//! `SELECT` whose `WHERE` an index can serve reads only the rows the index
+//! points at. Every statement writes straight to the file
 //! and syncs before it returns. The write-ahead log is not wired in yet, so a
 //! crash in the middle of a statement can leave it half applied.
 
 use std::{
     collections::{BTreeSet, HashSet},
     fmt, io,
+    ops::Bound,
     path::Path,
 };
 
 use crate::{
     ast::{CreateIndex, Delete, Insert, Select, Statement, Update},
     btree::{BTree, BTreeError},
-    buffer_pool::PagerWriter,
+    buffer_pool::{PagerReader, PagerWriter},
     catalog::{Catalog, CatalogError, IndexSchema, TableSchema},
     eval::{EvalError, Scope, eval},
-    index,
+    index::{self, Lookup},
     pager::Pager,
     parser::{ParseError, parse_sql, parse_statement},
     query::{self, Source},
@@ -599,13 +603,74 @@ impl Database {
             None => Source::no_table(),
             Some(from) => {
                 let schema = self.schema(&from.name)?;
+                let rows = match self.lookup(&schema, from.effective_name(), select) {
+                    Some(lookup) => self.index_rows(&lookup)?,
+                    None => self.rows(&schema)?,
+                };
                 Source {
                     scope: scope_for(&schema, from.effective_name()),
-                    rows: self.rows(&schema)?,
+                    rows,
                 }
             }
         };
         query::run(select, source)
+    }
+
+    /// The index lookup a `SELECT` on this table should use, if any.
+    fn lookup(&self, schema: &TableSchema, name: &str, select: &Select) -> Option<Lookup> {
+        let indexes: Vec<IndexSchema> = self
+            .catalog
+            .indexes_for_table(&schema.name)
+            .cloned()
+            .collect();
+        index::plan(schema, name, &indexes, select.where_clause.as_ref())
+    }
+
+    /// The rows whose index keys fall in the lookup's range, in index order.
+    /// Only the index pages on the way and the table pages holding those rows
+    /// are read.
+    fn index_rows(&self, lookup: &Lookup) -> Result<Vec<Row>, EngineError> {
+        let mut pages = PagerReader::new(&self.pager);
+        let tree = BTree::open(&mut pages, lookup.root)?;
+        let end = match &lookup.range.end {
+            Some(end) => Bound::Excluded(end.as_slice()),
+            None => Bound::Unbounded,
+        };
+        let entries = tree.range(&mut pages, Bound::Included(&lookup.range.start), end)?;
+        let ids = entries
+            .iter()
+            .map(|(key, _)| index::row_id(key))
+            .collect::<Option<Vec<_>>>()
+            .ok_or_else(|| {
+                TableError::Corrupt(format!("index {} has a key with no row id", lookup.index))
+            })?;
+        Ok(table::fetch(&self.pager, &ids)?)
+    }
+
+    /// How a `SELECT` would read its table: `SCAN t` for a full scan, or
+    /// `SEARCH t USING INDEX i (a = ?)` for an index lookup, listing the
+    /// conditions the index serves. A `SELECT` with no `FROM` gives
+    /// `NO TABLE`. Nothing runs.
+    pub fn explain(&self, sql: &str) -> Result<String, EngineError> {
+        let Statement::Select(select) = parse_statement(sql)? else {
+            return Err(EngineError::Invalid(
+                "explain needs a SELECT statement".into(),
+            ));
+        };
+        query::check_supported(&select)?;
+        let Some(from) = &select.from else {
+            return Ok("NO TABLE".into());
+        };
+        let schema = self.schema(&from.name)?;
+        Ok(match self.lookup(&schema, from.effective_name(), &select) {
+            Some(lookup) => format!(
+                "SEARCH {} USING INDEX {} ({})",
+                schema.name,
+                lookup.index,
+                lookup.terms.join(" AND ")
+            ),
+            None => format!("SCAN {}", schema.name),
+        })
     }
 }
 
