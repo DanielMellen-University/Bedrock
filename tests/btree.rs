@@ -459,3 +459,78 @@ fn deleting_long_keys_shrinks_a_tall_tree_level_by_level() {
     assert_eq!(heights.last(), Some(&1), "{heights:?}");
     empty_shape(&mut pool, tree);
 }
+
+/// Run random inserts, overwrites, deletes, lookups and ranges against the
+/// oracle. `key_of` turns a number into a key, so the same numbers come back.
+fn mixed_workload(seed: u64, ops: usize, key_of: impl Fn(u64) -> Vec<u8>) {
+    let temp = TempDir::new();
+    let mut pool = temp.create(32);
+    let tree = BTree::create(&mut pool).unwrap();
+    let mut oracle = Oracle::new();
+    let mut rng = Rng(seed);
+    let (mut deletes, mut hits) = (0, 0);
+    for op in 0..ops {
+        let key = key_of(rng.next() % 3000);
+        match rng.next() % 20 {
+            0..=8 => {
+                let room = MAX_ENTRY_LEN - key.len();
+                let len = (rng.next() as usize % 64).min(room);
+                let value = vec![(op % 251) as u8; len];
+                let old = tree.insert(&mut pool, &key, &value).unwrap();
+                assert_eq!(old, oracle.insert(key, value));
+            }
+            9..=15 => {
+                let old = tree.delete(&mut pool, &key).unwrap();
+                hits += usize::from(old.is_some());
+                deletes += 1;
+                assert_eq!(old, oracle.remove(&key));
+            }
+            16..=17 => {
+                assert_eq!(
+                    tree.get(&mut pool, &key).unwrap().as_ref(),
+                    oracle.get(&key)
+                );
+            }
+            _ => {
+                let end = key_of(rng.next() % 3000);
+                let (low, high) = if key <= end { (key, end) } else { (end, key) };
+                let got = tree
+                    .range(&mut pool, Bound::Included(&low), Bound::Excluded(&high))
+                    .unwrap();
+                let expected: Vec<Entry> = oracle
+                    .range(low.clone()..high.clone())
+                    .map(|(k, v)| (k.clone(), v.clone()))
+                    .collect();
+                assert_eq!(got, expected);
+            }
+        }
+        if op % 10 == 0 {
+            assert_eq!(tree.check(&mut pool).unwrap().entries, oracle.len());
+        }
+        if op % 2000 == 0 {
+            verify(&mut pool, tree, &oracle);
+        }
+    }
+    verify(&mut pool, tree, &oracle);
+    assert!(
+        deletes > ops / 4 && hits > deletes / 4,
+        "{deletes} deletes, {hits} hits"
+    );
+}
+
+#[test]
+fn mixed_small_key_workload_matches_the_reference_map() {
+    mixed_workload(0xfeed, 20_000, |n| (n as u16).to_be_bytes().to_vec());
+}
+
+#[test]
+fn mixed_long_key_workload_matches_the_reference_map() {
+    // Keys from a few bytes up to the longest allowed, so separators change
+    // length when nodes borrow and parents can overflow during a delete.
+    mixed_workload(0xbeef, 12_000, |n| {
+        let mut key = n.to_be_bytes().to_vec();
+        let len = 8 + (n.wrapping_mul(0x9e37_79b9) % (MAX_KEY_LEN as u64 - 7)) as usize;
+        key.resize(len, (n % 7) as u8);
+        key
+    });
+}
