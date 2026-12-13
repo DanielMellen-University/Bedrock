@@ -534,3 +534,55 @@ fn mixed_long_key_workload_matches_the_reference_map() {
         key
     });
 }
+
+#[test]
+fn deletes_and_rebalances_survive_reopen_through_a_small_cache() {
+    let temp = TempDir::new();
+    let mut rng = Rng(0x00c0_ffee);
+    let keys: Vec<Vec<u8>> = (0..3000)
+        .map(|_| {
+            let mut key = rng.next().to_be_bytes().to_vec();
+            key.resize(120, 2);
+            key
+        })
+        .collect();
+    let gone = shuffled(
+        keys.iter()
+            .step_by(3)
+            .chain(keys.iter().skip(1).step_by(3))
+            .cloned()
+            .collect(),
+        &mut rng,
+    );
+    let (root, oracle, shape) = {
+        // Four frames force dirty pages out during the deletes.
+        let mut pool = temp.create(4);
+        let (tree, mut oracle) = insert_and_verify(&mut pool, &keys);
+        delete_and_verify(&mut pool, tree, &mut oracle, &gone);
+        pool.flush().unwrap();
+        (tree.root(), oracle, tree.check(&mut pool).unwrap())
+    };
+    assert_eq!(oracle.len(), 1000);
+    let mut pool = temp.reopen(4);
+    let tree = BTree::open(&mut pool, root).unwrap();
+    assert_eq!(tree.check(&mut pool).unwrap(), shape);
+    verify(&mut pool, tree, &oracle);
+    for key in &gone {
+        assert_eq!(tree.get(&mut pool, key).unwrap(), None);
+    }
+
+    // Delete the rest after the reopen, write a few back and reopen again.
+    let mut oracle = oracle;
+    let rest: Vec<Vec<u8>> = oracle.keys().cloned().collect();
+    delete_and_verify(&mut pool, tree, &mut oracle, &rest);
+    empty_shape(&mut pool, tree);
+    for key in gone.iter().take(200) {
+        tree.insert(&mut pool, key, b"back").unwrap();
+        oracle.insert(key.clone(), b"back".to_vec());
+    }
+    pool.flush().unwrap();
+    drop(pool);
+    let mut pool = temp.reopen(8);
+    let tree = BTree::open(&mut pool, root).unwrap();
+    verify(&mut pool, tree, &oracle);
+}
