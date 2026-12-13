@@ -5,16 +5,23 @@
 //! and syncs before it returns. The write-ahead log is not wired in yet, so a
 //! crash in the middle of a statement can leave it half applied.
 
-use std::{collections::HashSet, fmt, io, path::Path};
+use std::{
+    collections::{BTreeSet, HashSet},
+    fmt, io,
+    path::Path,
+};
 
 use crate::{
-    ast::{Delete, Insert, Select, Statement, Update},
-    catalog::{Catalog, CatalogError, TableSchema},
+    ast::{CreateIndex, Delete, Insert, Select, Statement, Update},
+    btree::{BTree, BTreeError},
+    buffer_pool::PagerWriter,
+    catalog::{Catalog, CatalogError, IndexSchema, TableSchema},
     eval::{EvalError, Scope, eval},
+    index,
     pager::Pager,
     parser::{ParseError, parse_sql, parse_statement},
     query::{self, Source},
-    table::{self, Row, TableError},
+    table::{self, Row, RowId, TableError},
     types::{TypeError, Value, encode_row},
 };
 
@@ -25,6 +32,8 @@ pub enum EngineError {
     Parse(ParseError),
     Catalog(CatalogError),
     Storage(TableError),
+    /// An index B-tree could not be read or written.
+    Index(BTreeError),
     Eval(EvalError),
     /// A value does not fit its column.
     Type {
@@ -46,6 +55,7 @@ impl fmt::Display for EngineError {
             EngineError::Parse(error) => write!(f, "{error}"),
             EngineError::Catalog(error) => write!(f, "{error}"),
             EngineError::Storage(error) => write!(f, "{error}"),
+            EngineError::Index(error) => write!(f, "{error}"),
             EngineError::Eval(error) => write!(f, "{error}"),
             EngineError::Type { column, error } => write!(f, "column {column}: {error}"),
             EngineError::Constraint(reason) => write!(f, "constraint failed: {reason}"),
@@ -62,6 +72,7 @@ impl std::error::Error for EngineError {
             EngineError::Parse(error) => Some(error),
             EngineError::Catalog(error) => Some(error),
             EngineError::Storage(error) => Some(error),
+            EngineError::Index(error) => Some(error),
             EngineError::Eval(error) => Some(error),
             EngineError::Type { error, .. } => Some(error),
             _ => None,
@@ -93,6 +104,12 @@ impl From<TableError> for EngineError {
     }
 }
 
+impl From<BTreeError> for EngineError {
+    fn from(error: BTreeError) -> EngineError {
+        EngineError::Index(error)
+    }
+}
+
 impl From<EvalError> for EngineError {
     fn from(error: EvalError) -> EngineError {
         EngineError::Eval(error)
@@ -116,6 +133,16 @@ pub enum ExecResult {
     },
     /// `dropped` is false when `IF EXISTS` found no table.
     DroppedTable {
+        name: String,
+        dropped: bool,
+    },
+    /// `created` is false when `IF NOT EXISTS` found the index already there.
+    CreatedIndex {
+        name: String,
+        created: bool,
+    },
+    /// `dropped` is false when `IF EXISTS` found no index.
+    DroppedIndex {
         name: String,
         dropped: bool,
     },
@@ -219,8 +246,14 @@ impl Database {
             Statement::Select(select) => Ok(ExecResult::Rows(self.select(select)?)),
             Statement::Update(update) => self.update(update),
             Statement::Delete(delete) => self.delete(delete),
-            Statement::CreateIndex(_) => Err(EngineError::Unsupported("CREATE INDEX".into())),
-            Statement::DropIndex { .. } => Err(EngineError::Unsupported("DROP INDEX".into())),
+            Statement::CreateIndex(create) => self.create_index(create),
+            Statement::DropIndex { name, if_exists } => {
+                let dropped = self.catalog.drop_index(&mut self.pager, name, *if_exists)?;
+                Ok(ExecResult::DroppedIndex {
+                    name: name.clone(),
+                    dropped,
+                })
+            }
         }
     }
 }
@@ -290,14 +323,165 @@ impl Database {
             }
             rows.push(coerce(&schema, row)?);
         }
-        if !unique_keys(&schema).is_empty() {
+        let indexes = self.indexes(&schema);
+        check_index_keys(&indexes, rows.iter())?;
+        let keys = unique_keys(&schema, &indexes);
+        if !keys.is_empty() {
             let existing = self.rows(&schema)?;
-            check_unique(&schema, existing.iter().chain(&rows))?;
+            check_unique(&schema, &keys, existing.iter().chain(&rows))?;
         }
         let root = self.root(&schema)?;
-        table::insert(&mut self.pager, root, &rows)?;
+        let ids = table::insert(&mut self.pager, root, &rows)?;
+        for index in &indexes {
+            self.add_to_index(index, &rows, &ids)?;
+        }
         Ok(ExecResult::Inserted(rows.len()))
     }
+}
+
+/// An index of one table with the row positions of its columns.
+struct TableIndex {
+    schema: IndexSchema,
+    columns: Vec<usize>,
+}
+
+impl Database {
+    /// The indexes on a table.
+    fn indexes(&self, table: &TableSchema) -> Vec<TableIndex> {
+        self.catalog
+            .indexes_for_table(&table.name)
+            .map(|schema| TableIndex {
+                columns: index::columns(table, schema),
+                schema: schema.clone(),
+            })
+            .collect()
+    }
+
+    fn create_index(&mut self, stmt: &CreateIndex) -> Result<ExecResult, EngineError> {
+        let created = self.catalog.create_index(&mut self.pager, stmt)?;
+        if created && let Err(error) = self.build_index(&stmt.name) {
+            self.catalog
+                .drop_index(&mut self.pager, &stmt.name, false)?;
+            return Err(error);
+        }
+        Ok(ExecResult::CreatedIndex {
+            name: stmt.name.clone(),
+            created,
+        })
+    }
+
+    /// Fill an index from every row of its table and record its root page.
+    ///
+    /// The rows are checked before any page is written: every key must fit
+    /// and a `UNIQUE` index must find no duplicate.
+    fn build_index(&mut self, name: &str) -> Result<(), EngineError> {
+        let schema = self
+            .catalog
+            .index(name)
+            .cloned()
+            .ok_or_else(|| CatalogError::NoSuchIndex(name.to_string()))?;
+        let table = self.schema(&schema.table)?;
+        let rows = match table.root_page {
+            Some(root) => table::scan_ids(&self.pager, root)?,
+            None => Vec::new(),
+        };
+        let index = TableIndex {
+            columns: index::columns(&table, &schema),
+            schema,
+        };
+        let indexes = std::slice::from_ref(&index);
+        check_index_keys(indexes, rows.iter().map(|(_, row)| row))?;
+        if index.schema.unique {
+            check_unique(
+                &table,
+                std::slice::from_ref(&index.columns),
+                rows.iter().map(|(_, row)| row),
+            )?;
+        }
+        let mut pages = PagerWriter::new(&mut self.pager);
+        let tree = BTree::create(&mut pages)?;
+        for (id, row) in &rows {
+            tree.insert(&mut pages, &index::key(&index.columns, row, *id), &[])?;
+        }
+        pages.flush()?;
+        self.catalog
+            .set_index_root(&mut self.pager, name, tree.root())?;
+        Ok(())
+    }
+
+    /// Add new rows to an index. An index with no tree yet is built from the
+    /// whole table, which already holds the new rows.
+    fn add_to_index(
+        &mut self,
+        index: &TableIndex,
+        rows: &[Row],
+        ids: &[RowId],
+    ) -> Result<(), EngineError> {
+        let Some(root) = index.schema.root_page else {
+            return self.build_index(&index.schema.name);
+        };
+        let mut pages = PagerWriter::new(&mut self.pager);
+        let tree = BTree::open(&mut pages, root)?;
+        for (row, id) in rows.iter().zip(ids) {
+            tree.insert(&mut pages, &index::key(&index.columns, row, *id), &[])?;
+        }
+        pages.flush()?;
+        Ok(())
+    }
+
+    /// Bring an index in line with a table that was just rewritten: delete
+    /// the keys no row has any more and insert the new ones. Rows that kept
+    /// their place keep their keys, so nothing is written for them.
+    fn sync_index(
+        &mut self,
+        index: &TableIndex,
+        rows: &[Row],
+        ids: &[RowId],
+    ) -> Result<(), EngineError> {
+        let Some(root) = index.schema.root_page else {
+            return self.build_index(&index.schema.name);
+        };
+        let wanted: BTreeSet<Vec<u8>> = rows
+            .iter()
+            .zip(ids)
+            .map(|(row, id)| index::key(&index.columns, row, *id))
+            .collect();
+        let mut pages = PagerWriter::new(&mut self.pager);
+        let tree = BTree::open(&mut pages, root)?;
+        let stored: BTreeSet<Vec<u8>> = tree
+            .entries(&mut pages)?
+            .into_iter()
+            .map(|(key, _)| key)
+            .collect();
+        for key in stored.difference(&wanted) {
+            tree.delete(&mut pages, key)?;
+        }
+        for key in wanted.difference(&stored) {
+            tree.insert(&mut pages, key, &[])?;
+        }
+        pages.flush()?;
+        Ok(())
+    }
+}
+
+/// Fail if a row's indexed values are too long for an index key.
+fn check_index_keys<'a>(
+    indexes: &[TableIndex],
+    rows: impl Iterator<Item = &'a Row>,
+) -> Result<(), EngineError> {
+    for row in rows {
+        for index in indexes {
+            let len = index::values_key(&index.columns, row).len();
+            if len > index::MAX_VALUES_LEN {
+                return Err(EngineError::Invalid(format!(
+                    "index {}: key of {len} bytes is longer than the {} bytes an index key holds",
+                    index.schema.name,
+                    index::MAX_VALUES_LEN
+                )));
+            }
+        }
+    }
+    Ok(())
 }
 
 /// The row positions of the named columns. Unknown and repeated names are
@@ -341,8 +525,8 @@ fn coerce(schema: &TableSchema, row: Row) -> Result<Row, EngineError> {
 }
 
 /// The column sets whose values must be unique: the primary key, each
-/// `UNIQUE` column and each table-level `UNIQUE` list.
-fn unique_keys(schema: &TableSchema) -> Vec<Vec<usize>> {
+/// `UNIQUE` column, each table-level `UNIQUE` list and each `UNIQUE` index.
+fn unique_keys(schema: &TableSchema, indexes: &[TableIndex]) -> Vec<Vec<usize>> {
     let named = std::iter::once(&schema.primary_key)
         .filter(|key| !key.is_empty())
         .chain(&schema.unique_keys)
@@ -358,8 +542,12 @@ fn unique_keys(schema: &TableSchema) -> Vec<Vec<usize>> {
         .enumerate()
         .filter(|(_, column)| column.unique)
         .map(|(index, _)| vec![index]);
+    let indexed = indexes
+        .iter()
+        .filter(|index| index.schema.unique)
+        .map(|index| index.columns.clone());
     let mut keys: Vec<Vec<usize>> = Vec::new();
-    for key in named.chain(single) {
+    for key in named.chain(single).chain(indexed) {
         if !keys.contains(&key) {
             keys.push(key);
         }
@@ -371,9 +559,10 @@ fn unique_keys(schema: &TableSchema) -> Vec<Vec<usize>> {
 /// never clash, as in standard SQL.
 fn check_unique<'a>(
     schema: &TableSchema,
+    keys: &[Vec<usize>],
     rows: impl Iterator<Item = &'a Row> + Clone,
 ) -> Result<(), EngineError> {
-    for key in unique_keys(schema) {
+    for key in keys {
         let mut seen = HashSet::new();
         for row in rows.clone() {
             let values: Row = key
@@ -461,9 +650,14 @@ impl Database {
             count += 1;
         }
         if count > 0 {
-            check_unique(&schema, rows.iter())?;
+            let indexes = self.indexes(&schema);
+            check_index_keys(&indexes, rows.iter())?;
+            check_unique(&schema, &unique_keys(&schema, &indexes), rows.iter())?;
             let root = self.root(&schema)?;
-            table::rewrite(&mut self.pager, root, &rows)?;
+            let ids = table::rewrite(&mut self.pager, root, &rows)?;
+            for index in &indexes {
+                self.sync_index(index, &rows, &ids)?;
+            }
         }
         Ok(ExecResult::Updated(count))
     }
@@ -487,7 +681,10 @@ impl Database {
         let count = total - kept.len();
         if count > 0 {
             let root = self.root(&schema)?;
-            table::rewrite(&mut self.pager, root, &kept)?;
+            let ids = table::rewrite(&mut self.pager, root, &kept)?;
+            for index in &self.indexes(&schema) {
+                self.sync_index(index, &kept, &ids)?;
+            }
         }
         Ok(ExecResult::Deleted(count))
     }
@@ -562,10 +759,201 @@ mod tests {
             db.execute_sql("DROP TABLE t"),
             Err(EngineError::Catalog(CatalogError::NoSuchTable(_)))
         ));
+    }
+
+    /// Every key stored in an index's tree.
+    fn stored_keys(db: &Database, name: &str) -> Vec<Vec<u8>> {
+        let root = db.catalog().index(name).unwrap().root_page.unwrap();
+        let mut pages = crate::buffer_pool::PagerReader::new(&db.pager);
+        let tree = BTree::open(&mut pages, root).unwrap();
+        tree.check(&mut pages).unwrap();
+        tree.entries(&mut pages)
+            .unwrap()
+            .into_iter()
+            .map(|(key, _)| key)
+            .collect()
+    }
+
+    /// The keys an index should hold for the table's rows right now.
+    fn expected_keys(db: &Database, name: &str) -> Vec<Vec<u8>> {
+        let index = db.catalog().index(name).unwrap();
+        let schema = db.catalog().table(&index.table).unwrap();
+        let columns = index::columns(schema, index);
+        let mut keys: Vec<Vec<u8>> = table::scan_ids(&db.pager, schema.root_page.unwrap())
+            .unwrap()
+            .iter()
+            .map(|(id, row)| index::key(&columns, row, *id))
+            .collect();
+        keys.sort();
+        keys
+    }
+
+    fn assert_index_matches(db: &Database, name: &str) {
+        assert_eq!(stored_keys(db, name), expected_keys(db, name), "{name}");
+    }
+
+    #[test]
+    fn indexes_follow_inserts_updates_and_deletes() {
+        let temp = TempDir::new();
+        let mut db = Database::create(temp.db()).unwrap();
+        run(&mut db, "CREATE TABLE t (id INTEGER, tag TEXT, score REAL)");
+        let values: Vec<String> = (0..300)
+            .map(|i| format!("({i}, 'tag{}', {})", i % 7, i % 11))
+            .collect();
+        run(
+            &mut db,
+            &format!("INSERT INTO t VALUES {}", values.join(", ")),
+        );
+        assert_eq!(
+            run(&mut db, "CREATE INDEX t_tag ON t (tag, score)"),
+            ExecResult::CreatedIndex {
+                name: "t_tag".into(),
+                created: true
+            }
+        );
+        run(&mut db, "CREATE INDEX t_score ON t (score)");
+        assert_eq!(
+            run(&mut db, "CREATE INDEX IF NOT EXISTS t_score ON t (id)"),
+            ExecResult::CreatedIndex {
+                name: "t_score".into(),
+                created: false
+            }
+        );
+        assert_eq!(stored_keys(&db, "t_tag").len(), 300);
+        for sql in [
+            "INSERT INTO t VALUES (300, NULL, NULL), (301, 'tag1', 2.5)",
+            "UPDATE t SET score = score + 100 WHERE id % 5 = 0",
+            "UPDATE t SET tag = 'moved' WHERE id < 20",
+            "DELETE FROM t WHERE id % 3 = 0",
+            "DELETE FROM t WHERE tag = 'tag2'",
+            "UPDATE t SET id = id",
+            "DELETE FROM t WHERE id = -1",
+        ] {
+            run(&mut db, sql);
+            assert_index_matches(&db, "t_tag");
+            assert_index_matches(&db, "t_score");
+        }
+        drop(db);
+        let mut db = Database::open(temp.db()).unwrap();
+        assert_index_matches(&db, "t_tag");
+        run(&mut db, "INSERT INTO t VALUES (500, 'tag3', 1.0)");
+        assert_index_matches(&db, "t_tag");
+        run(&mut db, "DELETE FROM t");
+        assert!(stored_keys(&db, "t_tag").is_empty());
+        assert_eq!(
+            run(&mut db, "DROP INDEX t_tag"),
+            ExecResult::DroppedIndex {
+                name: "t_tag".into(),
+                dropped: true
+            }
+        );
+        assert_eq!(
+            run(&mut db, "DROP INDEX IF EXISTS t_tag"),
+            ExecResult::DroppedIndex {
+                name: "t_tag".into(),
+                dropped: false
+            }
+        );
         assert!(matches!(
-            db.execute_sql("CREATE INDEX i ON t (id)"),
-            Err(EngineError::Unsupported(_))
+            db.execute_sql("DROP INDEX t_tag"),
+            Err(EngineError::Catalog(CatalogError::NoSuchIndex(_)))
         ));
+    }
+
+    #[test]
+    fn an_index_on_an_empty_table_fills_as_rows_arrive() {
+        let temp = TempDir::new();
+        let mut db = Database::create(temp.db()).unwrap();
+        run(&mut db, "CREATE TABLE t (id INTEGER, name TEXT)");
+        run(&mut db, "CREATE INDEX t_name ON t (name)");
+        assert!(db.catalog().index("t_name").unwrap().root_page.is_some());
+        run(&mut db, "INSERT INTO t VALUES (1, 'b'), (2, 'a'), (3, 'b')");
+        assert_index_matches(&db, "t_name");
+        assert!(matches!(
+            db.execute_sql("CREATE INDEX bad ON t (nope)"),
+            Err(EngineError::Catalog(CatalogError::NoSuchColumn { .. }))
+        ));
+        assert!(matches!(
+            db.execute_sql("CREATE INDEX bad ON missing (id)"),
+            Err(EngineError::Catalog(CatalogError::NoSuchTable(_)))
+        ));
+    }
+
+    #[test]
+    fn an_index_left_without_a_tree_is_rebuilt_on_the_next_write() {
+        let temp = TempDir::new();
+        let mut db = Database::create(temp.db()).unwrap();
+        run(&mut db, "CREATE TABLE t (id INTEGER)");
+        run(&mut db, "INSERT INTO t VALUES (3), (1), (2)");
+        let stmt = match parse_statement("CREATE INDEX t_id ON t (id)").unwrap() {
+            Statement::CreateIndex(stmt) => stmt,
+            other => panic!("unexpected {other:?}"),
+        };
+        db.catalog.create_index(&mut db.pager, &stmt).unwrap();
+        assert_eq!(db.catalog().index("t_id").unwrap().root_page, None);
+        run(&mut db, "INSERT INTO t VALUES (4)");
+        assert_index_matches(&db, "t_id");
+        assert_eq!(stored_keys(&db, "t_id").len(), 4);
+    }
+
+    #[test]
+    fn unique_indexes_reject_duplicates_but_allow_nulls() {
+        let temp = TempDir::new();
+        let mut db = Database::create(temp.db()).unwrap();
+        run(&mut db, "CREATE TABLE t (id INTEGER, email TEXT)");
+        run(
+            &mut db,
+            "INSERT INTO t VALUES (1, 'a'), (2, 'b'), (3, 'a'), (4, NULL), (5, NULL)",
+        );
+        assert!(matches!(
+            db.execute_sql("CREATE UNIQUE INDEX t_email ON t (email)"),
+            Err(EngineError::Constraint(_))
+        ));
+        assert!(db.catalog().index("t_email").is_none());
+        run(&mut db, "DELETE FROM t WHERE id = 3");
+        run(&mut db, "CREATE UNIQUE INDEX t_email ON t (email)");
+        run(&mut db, "INSERT INTO t VALUES (6, NULL), (7, 'c')");
+        for sql in [
+            "INSERT INTO t VALUES (8, 'a')",
+            "INSERT INTO t VALUES (8, 'd'), (9, 'd')",
+            "UPDATE t SET email = 'b' WHERE id = 1",
+        ] {
+            assert!(
+                matches!(db.execute_sql(sql), Err(EngineError::Constraint(_))),
+                "{sql}"
+            );
+        }
+        assert_index_matches(&db, "t_email");
+        assert_eq!(stored_keys(&db, "t_email").len(), 6);
+    }
+
+    #[test]
+    fn keys_too_long_for_an_index_are_rejected_before_writing() {
+        let temp = TempDir::new();
+        let mut db = Database::create(temp.db()).unwrap();
+        run(&mut db, "CREATE TABLE t (id INTEGER, body TEXT)");
+        let long = "x".repeat(index::MAX_VALUES_LEN);
+        run(&mut db, &format!("INSERT INTO t VALUES (1, '{long}')"));
+        assert!(matches!(
+            db.execute_sql("CREATE INDEX t_body ON t (body)"),
+            Err(EngineError::Invalid(_))
+        ));
+        assert!(db.catalog().index("t_body").is_none());
+        run(&mut db, "DELETE FROM t");
+        run(&mut db, "CREATE INDEX t_body ON t (body)");
+        let fits = "y".repeat(index::MAX_VALUES_LEN - 3);
+        run(&mut db, &format!("INSERT INTO t VALUES (2, '{fits}')"));
+        for sql in [
+            format!("INSERT INTO t VALUES (3, 'short'), (4, '{long}')"),
+            format!("UPDATE t SET body = '{long}'"),
+        ] {
+            assert!(
+                matches!(db.execute_sql(&sql), Err(EngineError::Invalid(_))),
+                "{sql}"
+            );
+        }
+        assert_eq!(db.query("SELECT id FROM t").unwrap().rows.len(), 1);
+        assert_index_matches(&db, "t_body");
     }
 
     #[test]
