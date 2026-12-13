@@ -12,6 +12,7 @@ pub mod catalog;
 pub mod engine;
 pub mod eval;
 pub mod index;
+pub mod join;
 pub mod lexer;
 pub mod pager;
 pub mod parser;

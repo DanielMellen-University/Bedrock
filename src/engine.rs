@@ -4,7 +4,8 @@
 //! chains from [`crate::table`]. Each secondary index is a B-tree from
 //! [`crate::index`] kept in step with its table by every write, and a
 //! `SELECT` whose `WHERE` an index can serve reads only the rows the index
-//! points at. Every statement writes straight to the file
+//! points at. Joins pair each row of the first table with the rows of the
+//! next, through [`crate::join`]. Every statement writes straight to the file
 //! and syncs before it returns. The write-ahead log is not wired in yet, so a
 //! crash in the middle of a statement can leave it half applied.
 
@@ -16,12 +17,13 @@ use std::{
 };
 
 use crate::{
-    ast::{CreateIndex, Delete, Insert, Select, Statement, Update},
+    ast::{CreateIndex, Delete, Insert, JoinKind, Select, Statement, TableRef, Update},
     btree::{BTree, BTreeError},
     buffer_pool::{PagerReader, PagerWriter},
     catalog::{Catalog, CatalogError, IndexSchema, TableSchema},
     eval::{EvalError, Scope, eval},
     index::{self, Lookup},
+    join,
     pager::Pager,
     parser::{ParseError, parse_sql, parse_statement},
     query::{self, Source},
@@ -599,20 +601,26 @@ fn check_unique<'a>(
 impl Database {
     fn select(&self, select: &Select) -> Result<QueryResult, EngineError> {
         query::check_supported(select)?;
-        let source = match &select.from {
-            None => Source::no_table(),
-            Some(from) => {
-                let schema = self.schema(&from.name)?;
-                let rows = match self.lookup(&schema, from.effective_name(), select) {
-                    Some(lookup) => self.index_rows(&lookup)?,
-                    None => self.rows(&schema)?,
-                };
-                Source {
-                    scope: scope_for(&schema, from.effective_name()),
-                    rows,
-                }
-            }
+        let Some(from) = &select.from else {
+            return query::run(select, Source::no_table());
         };
+        let schema = self.schema(&from.name)?;
+        let rows = match self.lookup(&schema, from.effective_name(), select) {
+            Some(lookup) => self.index_rows(&lookup)?,
+            None => self.rows(&schema)?,
+        };
+        let mut source = Source {
+            scope: scope_for(&schema, from.effective_name()),
+            rows,
+        };
+        for clause in &select.joins {
+            let schema = self.schema(&clause.table.name)?;
+            let right = Source {
+                scope: scope_for(&schema, clause.table.effective_name()),
+                rows: self.rows(&schema)?,
+            };
+            source = join::join(source, clause.kind, right, clause.on.as_ref())?;
+        }
         query::run(select, source)
     }
 
@@ -647,10 +655,13 @@ impl Database {
         Ok(table::fetch(&self.pager, &ids)?)
     }
 
-    /// How a `SELECT` would read its table: `SCAN t` for a full scan, or
+    /// How a `SELECT` would read its tables: `SCAN t` for a full scan, or
     /// `SEARCH t USING INDEX i (a = ?)` for an index lookup, listing the
     /// conditions the index serves. A `SELECT` with no `FROM` gives
-    /// `NO TABLE`. Nothing runs.
+    /// `NO TABLE`. A join adds one line per joined table, such as
+    /// `LEFT JOIN SCAN orders AS o`, and every line names its alias. Only the
+    /// first table can use an index; joined tables are scanned for each of
+    /// its rows. Nothing runs, but a join's column names are still checked.
     pub fn explain(&self, sql: &str) -> Result<String, EngineError> {
         let Statement::Select(select) = parse_statement(sql)? else {
             return Err(EngineError::Invalid(
@@ -662,15 +673,56 @@ impl Database {
             return Ok("NO TABLE".into());
         };
         let schema = self.schema(&from.name)?;
-        Ok(match self.lookup(&schema, from.effective_name(), &select) {
+        let name = if select.joins.is_empty() {
+            schema.name.clone()
+        } else {
+            named(&schema, from)
+        };
+        let mut lines = vec![match self.lookup(&schema, from.effective_name(), &select) {
             Some(lookup) => format!(
-                "SEARCH {} USING INDEX {} ({})",
-                schema.name,
+                "SEARCH {name} USING INDEX {} ({})",
                 lookup.index,
                 lookup.terms.join(" AND ")
             ),
-            None => format!("SCAN {}", schema.name),
-        })
+            None => format!("SCAN {name}"),
+        }];
+        let mut scope = scope_for(&schema, from.effective_name());
+        for clause in &select.joins {
+            let schema = self.schema(&clause.table.name)?;
+            scope = scope.extended(
+                scope_for(&schema, clause.table.effective_name())
+                    .columns()
+                    .iter()
+                    .cloned(),
+            );
+            if let Some(on) = &clause.on {
+                query::check(on, &scope)?;
+            }
+            let kind = match clause.kind {
+                JoinKind::Inner => "INNER",
+                JoinKind::Left => "LEFT",
+                JoinKind::Cross => "CROSS",
+            };
+            lines.push(format!(
+                "{kind} JOIN SCAN {}",
+                named(&schema, &clause.table)
+            ));
+        }
+        if !select.joins.is_empty()
+            && let Some(condition) = &select.where_clause
+        {
+            query::check(condition, &scope)?;
+        }
+        Ok(lines.join("\n"))
+    }
+}
+
+/// A table's name as `explain` prints it in a join: with `AS alias` when the
+/// query gives it one.
+fn named(schema: &TableSchema, table: &TableRef) -> String {
+    match &table.alias {
+        Some(alias) => format!("{} AS {alias}", schema.name),
+        None => schema.name.clone(),
     }
 }
 
@@ -1306,7 +1358,9 @@ mod tests {
         ));
         for sql in [
             "SELECT DISTINCT id FROM t",
-            "SELECT * FROM t JOIN t AS u ON t.id = u.id",
+            "SELECT * FROM t JOIN t ON t.id = t.id",
+            "SELECT * FROM t AS a JOIN t AS A ON a.id = a.id",
+            "SELECT 1 JOIN t ON 1 = 1",
         ] {
             assert!(db.query(sql).is_err(), "{sql}");
         }

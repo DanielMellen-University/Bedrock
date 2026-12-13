@@ -191,8 +191,8 @@ write-ahead log yet.
 `bedrock::engine::Database` opens a database file and runs SQL against it.
 `CREATE TABLE`, `DROP TABLE`, `CREATE INDEX`, `DROP INDEX`, `INSERT`,
 `SELECT ... WHERE`, `UPDATE` and `DELETE` work today. `SELECT` can sort and cut its rows with `ORDER BY`,
-`LIMIT` and `OFFSET`, and fold them with `COUNT`, `SUM`, `AVG`, `MIN`, `MAX`
-and `GROUP BY`.
+`LIMIT` and `OFFSET`, fold them with `COUNT`, `SUM`, `AVG`, `MIN`, `MAX`
+and `GROUP BY`, and join tables with `INNER JOIN` and `LEFT JOIN`.
 
 ```rust
 let mut db = Database::open_or_create("shop.db")?;
@@ -215,7 +215,7 @@ Expressions support `=`, `!=`, `<`, `<=`, `>`, `>=`, `AND`, `OR`,
 `NOT`, `IS [NOT] NULL`, `IN`, `BETWEEN`, `LIKE`, `||`, unary minus and
 `+ - * / %`. Comparisons with `NULL` are unknown, and `WHERE` keeps only rows
 whose condition is true. Integer math fails on overflow, and division by zero
-gives `NULL`. Joins and `SELECT DISTINCT` parse but return a "not supported yet" error
+gives `NULL`. `SELECT DISTINCT` parses but returns a "not supported yet" error
 for now.
 
 `ORDER BY` sorts by one or more terms, each `ASC` (the default) or `DESC`. A
@@ -259,6 +259,44 @@ GROUP BY region
 HAVING SUM(qty) >= 10
 ORDER BY units DESC
 LIMIT 3;
+```
+
+`JOIN` (or `INNER JOIN`) keeps the row pairs its `ON` condition accepts.
+`LEFT JOIN` (or `LEFT OUTER JOIN`) also keeps each left row that matched
+nothing, with `NULL` in every column of the right table. `CROSS JOIN` pairs
+every row with every row. Joins chain left to right, so an `ON` condition can
+read the tables before it but not the ones after.
+
+```sql
+SELECT c.name, COUNT(o.id) AS orders, SUM(o.total) AS spent
+FROM customers AS c
+LEFT JOIN orders o ON o.customer_id = c.id AND o.total > 10
+WHERE c.city = 'Calgary'
+GROUP BY c.name
+ORDER BY spent DESC;
+```
+
+A table can take an alias, with or without `AS`, and is then named only by
+that alias. A table joined to itself needs one, since two tables may not
+share a name. Columns are named `alias.col`, or just `col` when only one
+table has it; a bare name that more than one table has is an "ambiguous
+column name" error. `SELECT *` lists every column of every table in join
+order and `SELECT c.*` lists one table's columns.
+
+`ON` runs during the join and `WHERE` runs on the joined rows. That matters
+for `LEFT JOIN`: a condition on the right table in `ON` keeps the left row
+with `NULL`s, while the same condition in `WHERE` drops it. `NULL` never
+equals `NULL`, so rows with `NULL` join keys match nothing. Grouping,
+`HAVING`, `ORDER BY` and `LIMIT` then work on the joined rows as they do on
+one table.
+
+Each join is a nested loop: every row so far is tried against every row of
+the next table. The first table can still use an index for its `WHERE`
+conditions, and `Database::explain` gives one line per table:
+
+```text
+SEARCH customers AS c USING INDEX customers_city (city = ?)
+LEFT JOIN SCAN orders AS o
 ```
 
 Statements do not go through the write-ahead log yet, and a dropped table's
