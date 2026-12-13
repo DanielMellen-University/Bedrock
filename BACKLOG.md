@@ -6,7 +6,7 @@ Items are ranked from highest priority. Agents claim the lowest-numbered open it
 2. **Database file and pager (done).** Fixed 4 KiB pages, file header, read and write page by number. Done when a test writes pages, reopens the file and reads back the same bytes.
 3. **Buffer pool (done).** Caches pages in memory, tracks dirty pages, evicts with LRU when full. Done when repeated reads of one page hit memory once, and dirty pages reach disk on flush.
 4. **B-tree lookup and insert (done).** Leaf and internal node layout, search, insert with leaf splits. Done when 10,000 random keys insert and every one is found in sorted order.
-5. **B-tree delete and rebalance.** Delete keys, merge or borrow from sibling nodes. Done when deleting half the keys keeps the tree balanced and the rest findable.
+5. **B-tree delete and rebalance (done).** Delete keys, merge or borrow from sibling nodes. Done when deleting half the keys keeps the tree balanced and the rest findable.
 6. **Write-ahead log (done).** Every change is appended to the log before its page is written. Done when the log holds a record for each change, and a test proves log-before-page order.
 7. **Crash recovery (done).** Redo committed transactions and undo unfinished ones when the file reopens. Done when a test kills the process at random points during writes and reopen always shows only committed data.
 8. **SQL lexer and parser (done).** Turns SQL text into a syntax tree for the supported statements. Done when each supported statement parses, and bad SQL gives an error with line and column.
