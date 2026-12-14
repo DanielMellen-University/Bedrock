@@ -113,11 +113,44 @@ impl State {
         let keep = self.position(index);
         self.log.truncate(keep);
     }
+
+    pub fn snapshot(&self) -> Option<Snapshot> {
+        self.snapshot.clone()
+    }
+
+    pub fn check_snapshot(&self, snapshot: &Snapshot) -> Result<()> {
+        if snapshot.meta.last_index <= self.offset {
+            return Err(RaftLogError::StaleSnapshot {
+                have: self.offset,
+                got: snapshot.meta.last_index,
+            });
+        }
+        Ok(())
+    }
+
+    /// Drops the entries the snapshot covers. When the log has the
+    /// snapshot's last entry with the same term the entries after it stay.
+    /// Otherwise the log disagrees with the snapshot and is cleared.
+    pub fn apply_snapshot(&mut self, snapshot: Snapshot) {
+        let meta = snapshot.meta;
+        let matches = meta.last_index <= self.last_index()
+            && self.term_at(meta.last_index) == Ok(meta.last_term);
+        if matches {
+            let covered = self.position(meta.last_index) + 1;
+            self.log.drain(..covered);
+        } else {
+            self.log.clear();
+        }
+        self.offset = meta.last_index;
+        self.offset_term = meta.last_term;
+        self.snapshot = Some(snapshot);
+    }
 }
 
 #[cfg(test)]
 pub(crate) mod tests {
     use super::*;
+    use crate::raftlog::SnapshotMeta;
 
     pub fn run(from: u64, to: u64, term: u64) -> Vec<LogEntry> {
         (from..=to)
@@ -200,6 +233,71 @@ pub(crate) mod tests {
             state.check_truncate(0),
             Err(RaftLogError::Compacted { index: 0 })
         );
+    }
+
+    fn snap(last_index: u64, last_term: u64) -> Snapshot {
+        Snapshot {
+            meta: SnapshotMeta {
+                last_index,
+                last_term,
+            },
+            data: b"state".to_vec(),
+            members: vec![1, 2],
+        }
+    }
+
+    fn save(state: &mut State, snapshot: Snapshot) -> Result<()> {
+        state.check_snapshot(&snapshot)?;
+        state.apply_snapshot(snapshot);
+        Ok(())
+    }
+
+    #[test]
+    fn a_snapshot_keeps_the_entries_after_it() {
+        let mut state = with_log(&run(1, 3, 1));
+        state.apply_append(&run(4, 6, 2));
+        save(&mut state, snap(4, 2)).unwrap();
+        assert_eq!(state.snapshot(), Some(snap(4, 2)));
+        assert_eq!((state.first_index(), state.last_index()), (5, 6));
+        assert_eq!(state.term_at(4), Ok(2));
+        assert_eq!(state.entries(5, 7), Ok(run(5, 6, 2)));
+        assert_eq!(
+            state.entries(4, 6),
+            Err(RaftLogError::Compacted { index: 4 })
+        );
+        assert_eq!(state.term_at(3), Err(RaftLogError::Compacted { index: 3 }));
+        assert_eq!(
+            state.check_truncate(4),
+            Err(RaftLogError::Compacted { index: 4 })
+        );
+    }
+
+    #[test]
+    fn a_snapshot_past_the_log_or_with_another_term_clears_it() {
+        let mut state = with_log(&run(1, 3, 1));
+        save(&mut state, snap(10, 4)).unwrap();
+        assert_eq!((state.first_index(), state.last_index()), (11, 10));
+        assert_eq!(state.term_at(10), Ok(4));
+
+        let mut state = with_log(&run(1, 5, 1));
+        save(&mut state, snap(3, 2)).unwrap();
+        assert_eq!(state.last_index(), 3);
+        assert_eq!(state.term_at(3), Ok(2));
+    }
+
+    #[test]
+    fn an_old_snapshot_is_stale() {
+        let mut state = with_log(&run(1, 5, 1));
+        save(&mut state, snap(4, 1)).unwrap();
+        assert_eq!(
+            save(&mut state, snap(4, 1)),
+            Err(RaftLogError::StaleSnapshot { have: 4, got: 4 })
+        );
+        assert_eq!(
+            save(&mut state, snap(2, 1)),
+            Err(RaftLogError::StaleSnapshot { have: 4, got: 2 })
+        );
+        assert_eq!(state.last_index(), 5);
     }
 
     #[test]
