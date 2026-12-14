@@ -3,7 +3,9 @@
 
 use std::{
     fs,
-    path::PathBuf,
+    io::{BufRead, BufReader, Write},
+    path::{Path, PathBuf},
+    process::{Command, Stdio},
     sync::{
         Arc,
         atomic::{AtomicBool, AtomicUsize, Ordering},
@@ -14,7 +16,7 @@ use std::{
 };
 
 use bedrock::{
-    engine::QueryResult,
+    engine::{Database, QueryResult},
     mvcc::{MvccDatabase, Snapshot},
     types::Value,
 };
@@ -449,4 +451,111 @@ fn snapshots_move_between_threads() {
         .join()
         .unwrap();
     assert_eq!(count, vec![vec![int(3)]]);
+}
+
+const WORKER_DIR_ENV: &str = "BEDROCK_MVCC_WORKER_DIR";
+const ROWS: i64 = 20;
+
+/// What the table holds after `k` commits of the worker.
+fn after_commits(k: i64) -> Vec<Vec<Value>> {
+    (k..ROWS)
+        .chain(101..=100 + k)
+        .map(|id| vec![int(id), int(k)])
+        .collect()
+}
+
+/// The child process: commits one transaction at a time, holding a snapshot
+/// from before each one so old row versions stay in memory, and waits for
+/// a line on stdin before the next commit.
+fn mvcc_work(dir: &Path) {
+    let db = MvccDatabase::create(dir.join("test.db")).unwrap();
+    let values: Vec<String> = (0..ROWS).map(|id| format!("({id}, 0)")).collect();
+    db.execute_sql(&format!(
+        "CREATE TABLE t (id INTEGER PRIMARY KEY, n INTEGER); CREATE INDEX t_n ON t (n); \
+         INSERT INTO t VALUES {}",
+        values.join(", ")
+    ))
+    .unwrap();
+    let mut held = Vec::new();
+    let mut stdin = std::io::stdin().lock();
+    for k in 1..ROWS {
+        held.push(db.snapshot().unwrap());
+        db.execute_sql(&format!(
+            "UPDATE t SET n = {k}; DELETE FROM t WHERE id = {}; INSERT INTO t VALUES ({}, {k})",
+            k - 1,
+            100 + k
+        ))
+        .unwrap();
+        for (age, snapshot) in held.iter().enumerate() {
+            let seen = rows(snapshot.query("SELECT id, n FROM t ORDER BY id").unwrap());
+            assert_eq!(seen, after_commits(age as i64));
+        }
+        println!("commit {k} {}", db.saved_versions());
+        let mut line = String::new();
+        stdin.read_line(&mut line).unwrap();
+    }
+}
+
+/// Entry point for the child process. Does nothing in a normal test run.
+#[test]
+fn mvcc_crash_worker() {
+    if let Ok(dir) = std::env::var(WORKER_DIR_ENV) {
+        mvcc_work(Path::new(&dir));
+    }
+}
+
+#[test]
+fn a_crash_with_old_versions_in_memory_reopens_at_the_last_commit() {
+    for kill_after in [1, 7, ROWS - 1] {
+        let temp = TempDir::new();
+        let mut child = Command::new(std::env::current_exe().unwrap())
+            .args([
+                "--exact",
+                "mvcc_crash_worker",
+                "--nocapture",
+                "--test-threads=1",
+            ])
+            .env(WORKER_DIR_ENV, &temp.0)
+            .stdin(Stdio::piped())
+            .stdout(Stdio::piped())
+            .stderr(Stdio::null())
+            .spawn()
+            .unwrap();
+        let mut input = child.stdin.take().unwrap();
+        let mut acked = 0;
+        for line in BufReader::new(child.stdout.take().unwrap()).lines() {
+            let line = line.unwrap();
+            let Some((_, rest)) = line.split_once("commit ") else {
+                continue;
+            };
+            let (k, versions) = rest.split_once(' ').unwrap();
+            acked = k.parse().unwrap();
+            assert!(
+                versions.parse::<usize>().unwrap() > 0,
+                "old versions are held"
+            );
+            if acked == kill_after {
+                child.kill().unwrap();
+                break;
+            }
+            writeln!(input, "go").unwrap();
+        }
+        child.wait().unwrap();
+        assert_eq!(acked, kill_after, "the worker stopped early");
+
+        let reopened = Database::open(temp.db()).unwrap();
+        let want = after_commits(kill_after);
+        let scan = "SELECT id, n FROM t ORDER BY id";
+        assert_eq!(rows(reopened.query(scan).unwrap()), want);
+        let indexed = format!("SELECT id, n FROM t WHERE n = {kill_after} ORDER BY id");
+        assert!(reopened.explain(&indexed).unwrap().starts_with("SEARCH"));
+        assert_eq!(rows(reopened.query(&indexed).unwrap()), want);
+        drop(reopened);
+
+        let db = MvccDatabase::open(temp.db()).unwrap();
+        assert_eq!(db.saved_versions(), 0);
+        let snapshot = db.snapshot().unwrap();
+        db.execute_sql("DELETE FROM t").unwrap();
+        assert_eq!(rows(snapshot.query(scan).unwrap()), want);
+    }
 }
