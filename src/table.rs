@@ -20,7 +20,7 @@ use std::{
 };
 
 use crate::{
-    pager::{PAGE_SIZE, Pager},
+    pager::{PAGE_SIZE, PageSource, Pager},
     types::{TypeError, Value, decode_row, encode_row},
     wal::crc32,
 };
@@ -169,7 +169,10 @@ fn payload_len(rows: &[Vec<u8>]) -> usize {
 
 /// Read every page of a chain, checking that it stays inside the file and
 /// never loops.
-fn read_chain(pager: &Pager, root: u64) -> Result<Vec<(u64, RowPage)>, TableError> {
+fn read_chain<P: PageSource + ?Sized>(
+    pager: &P,
+    root: u64,
+) -> Result<Vec<(u64, RowPage)>, TableError> {
     let mut pages = Vec::new();
     let mut seen = HashSet::new();
     let mut number = root;
@@ -224,7 +227,7 @@ pub fn create(pager: &mut Pager) -> Result<u64, TableError> {
 }
 
 /// Read every row of the table in storage order.
-pub fn scan(pager: &Pager, root: u64) -> Result<Vec<Row>, TableError> {
+pub fn scan<P: PageSource + ?Sized>(pager: &P, root: u64) -> Result<Vec<Row>, TableError> {
     let mut rows = Vec::new();
     for (_, page) in read_chain(pager, root)? {
         for bytes in page.rows {
@@ -235,7 +238,10 @@ pub fn scan(pager: &Pager, root: u64) -> Result<Vec<Row>, TableError> {
 }
 
 /// Read every row of the table in storage order, each with its id.
-pub fn scan_ids(pager: &Pager, root: u64) -> Result<Vec<(RowId, Row)>, TableError> {
+pub fn scan_ids<P: PageSource + ?Sized>(
+    pager: &P,
+    root: u64,
+) -> Result<Vec<(RowId, Row)>, TableError> {
     let mut rows = Vec::new();
     for (page, contents) in read_chain(pager, root)? {
         for (slot, bytes) in contents.rows.iter().enumerate() {
@@ -254,7 +260,7 @@ pub fn scan_ids(pager: &Pager, root: u64) -> Result<Vec<(RowId, Row)>, TableErro
 /// Only the pages those rows are on are read, each one once. An id that
 /// names a page that is not a table page, or a slot past the page's last
 /// row, is an error.
-pub fn fetch(pager: &Pager, ids: &[RowId]) -> Result<Vec<Row>, TableError> {
+pub fn fetch<P: PageSource + ?Sized>(pager: &P, ids: &[RowId]) -> Result<Vec<Row>, TableError> {
     let mut pages: HashMap<u64, RowPage> = HashMap::new();
     let mut rows = Vec::with_capacity(ids.len());
     let mut buf = [0; PAGE_SIZE];
@@ -358,7 +364,7 @@ pub fn rewrite(pager: &mut Pager, root: u64, rows: &[Row]) -> Result<Vec<RowId>,
 }
 
 /// The page numbers of a table's chain, in order.
-pub fn pages(pager: &Pager, root: u64) -> Result<Vec<u64>, TableError> {
+pub fn pages<P: PageSource + ?Sized>(pager: &P, root: u64) -> Result<Vec<u64>, TableError> {
     Ok(read_chain(pager, root)?
         .into_iter()
         .map(|(number, _)| number)
@@ -529,6 +535,41 @@ mod tests {
         let fits = vec![Value::Blob(vec![1; MAX_ROW_LEN - 9])];
         insert(&mut pager, root, std::slice::from_ref(&fits)).unwrap();
         assert_eq!(scan(&pager, root).unwrap(), vec![fits]);
+    }
+
+    /// A page source that counts the pages read through it.
+    struct Counting<'a> {
+        pager: &'a Pager,
+        reads: std::cell::Cell<usize>,
+    }
+
+    impl PageSource for Counting<'_> {
+        fn page_count(&self) -> u64 {
+            self.pager.page_count()
+        }
+
+        fn read_page(&self, number: u64, page: &mut [u8; PAGE_SIZE]) -> io::Result<()> {
+            self.reads.set(self.reads.get() + 1);
+            self.pager.read_page(number, page)
+        }
+    }
+
+    #[test]
+    fn reads_work_through_any_page_source() {
+        let temp = TempDir::new();
+        let mut pager = pager(&temp);
+        let root = create(&mut pager).unwrap();
+        let rows: Vec<Row> = (0..300).map(|i| row(i, "a fairly long name")).collect();
+        let ids = insert(&mut pager, root, &rows).unwrap();
+        let source = Counting {
+            pager: &pager,
+            reads: std::cell::Cell::new(0),
+        };
+        assert_eq!(scan(&source, root).unwrap(), rows);
+        let chain = pages(&source, root).unwrap().len();
+        assert_eq!(source.reads.get(), 2 * chain);
+        assert_eq!(fetch(&source, &ids[..1]).unwrap(), rows[..1]);
+        assert_eq!(scan_ids(&source, root).unwrap().len(), rows.len());
     }
 
     #[test]
