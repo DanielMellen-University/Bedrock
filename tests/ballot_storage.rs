@@ -1,5 +1,3 @@
-#![allow(dead_code)]
-
 //! Ballot's storage tests, run against Bedrock.
 //!
 //! Ballot keeps a Raft node's term, vote, log, snapshot and key-value data
@@ -27,6 +25,7 @@ mod ballot_shape {
             pub struct $name(u64);
 
             impl $name {
+                #[allow(dead_code)]
                 pub const ZERO: $name = $name(0);
 
                 pub fn new(value: u64) -> Self {
