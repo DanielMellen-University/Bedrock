@@ -114,6 +114,29 @@ impl State {
         self.log.truncate(keep);
     }
 
+    pub fn kv_get(&self, key: &[u8]) -> Option<Vec<u8>> {
+        self.kv.get(key).cloned()
+    }
+
+    pub fn kv_pairs(&self) -> Vec<(Vec<u8>, Vec<u8>)> {
+        self.kv
+            .iter()
+            .map(|(k, v)| (k.clone(), v.clone()))
+            .collect()
+    }
+
+    pub fn apply_kv_put(&mut self, key: &[u8], value: &[u8]) {
+        self.kv.insert(key.to_vec(), value.to_vec());
+    }
+
+    pub fn apply_kv_delete(&mut self, key: &[u8]) {
+        self.kv.remove(key);
+    }
+
+    pub fn apply_kv_replace(&mut self, pairs: &[(Vec<u8>, Vec<u8>)]) {
+        self.kv = pairs.iter().cloned().collect();
+    }
+
     pub fn snapshot(&self) -> Option<Snapshot> {
         self.snapshot.clone()
     }
@@ -298,6 +321,35 @@ pub(crate) mod tests {
             Err(RaftLogError::StaleSnapshot { have: 4, got: 2 })
         );
         assert_eq!(state.last_index(), 5);
+    }
+
+    #[test]
+    fn key_value_changes_read_back_sorted() {
+        let mut state = State::default();
+        assert_eq!(state.kv_get(b"a"), None);
+        state.apply_kv_put(b"c", b"3");
+        state.apply_kv_put(b"a", b"1");
+        state.apply_kv_put(b"b", b"2");
+        state.apply_kv_put(b"a", b"9");
+        state.apply_kv_delete(b"b");
+        state.apply_kv_delete(b"missing");
+        assert_eq!(state.kv_get(b"a"), Some(b"9".to_vec()));
+        assert_eq!(
+            state.kv_pairs(),
+            [
+                (b"a".to_vec(), b"9".to_vec()),
+                (b"c".to_vec(), b"3".to_vec())
+            ]
+        );
+    }
+
+    #[test]
+    fn replacing_the_key_values_drops_the_old_keys() {
+        let mut state = State::default();
+        state.apply_kv_put(b"old", b"x");
+        state.apply_kv_replace(&[(b"new".to_vec(), b"y".to_vec())]);
+        assert_eq!(state.kv_get(b"old"), None);
+        assert_eq!(state.kv_pairs().len(), 1);
     }
 
     #[test]
