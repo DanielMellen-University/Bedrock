@@ -1572,3 +1572,334 @@ mod crash {
         assert_eq!(observe(&store), observe(&twin));
     }
 }
+
+/// A reference store with the plain semantics of Ballot's in-memory
+/// backend, used to check Bedrock against random call sequences.
+mod model {
+    use super::*;
+    use std::collections::BTreeMap;
+
+    #[derive(Default)]
+    pub struct Model {
+        hard_state: HardState,
+        log: Vec<Entry>,
+        offset: u64,
+        offset_term: Term,
+        snapshot: Option<Snapshot>,
+        kv: BTreeMap<Vec<u8>, Vec<u8>>,
+    }
+
+    impl Model {
+        fn position(&self, index: LogIndex) -> usize {
+            (index.get() - self.offset - 1) as usize
+        }
+    }
+
+    impl Storage for Model {
+        fn hard_state(&self) -> Result<HardState> {
+            Ok(self.hard_state)
+        }
+
+        fn save_hard_state(&mut self, state: HardState) -> Result<()> {
+            self.hard_state = state;
+            Ok(())
+        }
+
+        fn first_index(&self) -> Result<LogIndex> {
+            Ok(idx(self.offset + 1))
+        }
+
+        fn last_index(&self) -> Result<LogIndex> {
+            Ok(idx(self.offset + self.log.len() as u64))
+        }
+
+        fn term_at(&self, index: LogIndex) -> Result<Term> {
+            if index == LogIndex::ZERO {
+                return Ok(Term::ZERO);
+            }
+            if index.get() < self.offset {
+                return Err(StorageError::Compacted { index });
+            }
+            if index.get() == self.offset {
+                return Ok(self.offset_term);
+            }
+            if index > self.last_index()? {
+                return Err(StorageError::Unavailable { index });
+            }
+            Ok(self.log[self.position(index)].term)
+        }
+
+        fn entries(&self, from: LogIndex, to: LogIndex) -> Result<Vec<Entry>> {
+            if from.get() <= self.offset {
+                return Err(StorageError::Compacted { index: from });
+            }
+            let end = self.last_index()?.next();
+            if to > end {
+                return Err(StorageError::Unavailable { index: end });
+            }
+            if from >= to {
+                return Ok(Vec::new());
+            }
+            Ok(self.log[self.position(from)..self.position(to)].to_vec())
+        }
+
+        fn append(&mut self, entries: &[Entry]) -> Result<()> {
+            let mut expected = self.last_index()?.next();
+            let mut previous = self.term_at(self.last_index()?)?;
+            for entry in entries {
+                if entry.index != expected {
+                    return Err(StorageError::NotContiguous {
+                        expected,
+                        got: entry.index,
+                    });
+                }
+                if entry.term < previous {
+                    return Err(StorageError::TermWentBack {
+                        index: entry.index,
+                        term: entry.term,
+                        previous,
+                    });
+                }
+                expected = expected.next();
+                previous = entry.term;
+            }
+            self.log.extend_from_slice(entries);
+            Ok(())
+        }
+
+        fn truncate_from(&mut self, index: LogIndex) -> Result<()> {
+            if index.get() <= self.offset {
+                return Err(StorageError::Compacted { index });
+            }
+            let end = self.last_index()?.next();
+            if index > end {
+                return Err(StorageError::Unavailable { index });
+            }
+            let keep = self.position(index);
+            self.log.truncate(keep);
+            Ok(())
+        }
+
+        fn snapshot(&self) -> Result<Option<Snapshot>> {
+            Ok(self.snapshot.clone())
+        }
+
+        fn save_snapshot(&mut self, snapshot: Snapshot) -> Result<()> {
+            let meta = snapshot.meta;
+            if meta.last_index.get() <= self.offset {
+                return Err(StorageError::StaleSnapshot {
+                    have: idx(self.offset),
+                    got: meta.last_index,
+                });
+            }
+            let matches = meta.last_index <= self.last_index()?
+                && self.term_at(meta.last_index)? == meta.last_term;
+            if matches {
+                let covered = self.position(meta.last_index) + 1;
+                self.log.drain(..covered);
+            } else {
+                self.log.clear();
+            }
+            self.offset = meta.last_index.get();
+            self.offset_term = meta.last_term;
+            self.snapshot = Some(snapshot);
+            Ok(())
+        }
+
+        fn kv_get(&self, key: &[u8]) -> Result<Option<Vec<u8>>> {
+            Ok(self.kv.get(key).cloned())
+        }
+
+        fn kv_put(&mut self, key: &[u8], value: &[u8]) -> Result<()> {
+            self.kv.insert(key.to_vec(), value.to_vec());
+            Ok(())
+        }
+
+        fn kv_delete(&mut self, key: &[u8]) -> Result<()> {
+            self.kv.remove(key);
+            Ok(())
+        }
+
+        fn kv_pairs(&self) -> Result<Vec<(Vec<u8>, Vec<u8>)>> {
+            Ok(self
+                .kv
+                .iter()
+                .map(|(k, v)| (k.clone(), v.clone()))
+                .collect())
+        }
+
+        fn kv_replace(&mut self, pairs: Vec<(Vec<u8>, Vec<u8>)>) -> Result<()> {
+            self.kv = pairs.into_iter().collect();
+            Ok(())
+        }
+    }
+}
+
+/// Random call sequences against Bedrock and the reference, with restarts
+/// and crashes in between. Every call must give the same answer on both.
+mod random {
+    use super::model::Model;
+    use super::*;
+
+    struct Rng(u64);
+
+    impl Rng {
+        fn next(&mut self) -> u64 {
+            self.0 ^= self.0 << 13;
+            self.0 ^= self.0 >> 7;
+            self.0 ^= self.0 << 17;
+            self.0
+        }
+
+        fn below(&mut self, n: u64) -> u64 {
+            self.next() % n
+        }
+    }
+
+    fn same_view<A: Storage, B: Storage>(real: &A, model: &B, context: &str) {
+        assert_eq!(real.hard_state(), model.hard_state(), "{context}");
+        assert_eq!(real.first_index(), model.first_index(), "{context}");
+        assert_eq!(real.last_index(), model.last_index(), "{context}");
+        assert_eq!(real.snapshot(), model.snapshot(), "{context}");
+        assert_eq!(real.kv_pairs(), model.kv_pairs(), "{context}");
+        let first = model.first_index().unwrap();
+        let end = model.last_index().unwrap().next();
+        assert_eq!(
+            real.entries(first, end),
+            model.entries(first, end),
+            "{context}"
+        );
+        assert_eq!(real.term_at(idx(0)), model.term_at(idx(0)), "{context}");
+        assert_eq!(
+            real.term_at(idx(first.get().saturating_sub(1))),
+            model.term_at(idx(first.get().saturating_sub(1))),
+            "{context}"
+        );
+    }
+
+    /// Makes one random call on both stores. Returns the name of the call
+    /// when it was a change the stores accepted.
+    fn one_call(
+        rng: &mut Rng,
+        real: &mut BedrockStorage<MemMedium>,
+        model: &mut Model,
+        context: &str,
+    ) -> Option<&'static str> {
+        let first = model.first_index().unwrap().get();
+        let last = model.last_index().unwrap().get();
+        let last_term = model.term_at(idx(last)).unwrap().get();
+        let key = [b'a' + rng.below(5) as u8];
+        match rng.below(12) {
+            0 => {
+                let state = state(
+                    rng.below(9),
+                    [None, Some(1), Some(2)][rng.below(3) as usize],
+                );
+                let done = real.save_hard_state(state);
+                assert_eq!(done, model.save_hard_state(state), "{context}");
+            }
+            1..=3 => {
+                let count = 1 + rng.below(4);
+                let start = match rng.below(10) {
+                    0 => last + 2,
+                    _ => last + 1,
+                };
+                let lower = if rng.below(10) == 0 { 1 } else { 0 };
+                let term = (last_term + rng.below(2)).saturating_sub(lower);
+                let entries = run(start, start + count - 1, term);
+                let done = real.append(&entries);
+                assert_eq!(done, model.append(&entries), "{context}");
+                return done.is_ok().then_some("append");
+            }
+            4 | 5 => {
+                let index = first.saturating_sub(1) + rng.below(last + 4 - first.min(last + 3));
+                let done = real.truncate_from(idx(index));
+                assert_eq!(
+                    done,
+                    model.truncate_from(idx(index)),
+                    "{context} truncate {index}"
+                );
+                return done.is_ok().then_some("truncate");
+            }
+            6 => {
+                let index = first + rng.below(last + 3 - first.min(last + 2));
+                let known = model
+                    .term_at(idx(index))
+                    .map(|t| t.get())
+                    .unwrap_or(last_term + 1);
+                let term = if rng.below(5) == 0 { known + 1 } else { known };
+                let mut snapshot = snap(index, term, b"data");
+                snapshot.members = (0..rng.below(4)).map(NodeId::new).collect();
+                let done = real.save_snapshot(snapshot.clone());
+                assert_eq!(
+                    done,
+                    model.save_snapshot(snapshot),
+                    "{context} snapshot {index}"
+                );
+                return done.is_ok().then_some("snapshot");
+            }
+            7 | 8 => {
+                let value = rng.next().to_le_bytes();
+                assert_eq!(
+                    real.kv_put(&key, &value),
+                    model.kv_put(&key, &value),
+                    "{context}"
+                );
+            }
+            9 => assert_eq!(real.kv_delete(&key), model.kv_delete(&key), "{context}"),
+            10 => {
+                let pairs: Vec<_> = (0..rng.below(4))
+                    .map(|i| (vec![b'p', i as u8], rng.next().to_le_bytes().to_vec()))
+                    .collect();
+                assert_eq!(
+                    real.kv_replace(pairs.clone()),
+                    model.kv_replace(pairs),
+                    "{context}"
+                );
+            }
+            _ => {
+                let from = idx(first + rng.below(last + 2 - first.min(last + 1)));
+                let to = idx(from.get() + rng.below(5));
+                assert_eq!(real.entries(from, to), model.entries(from, to), "{context}");
+                assert_eq!(real.term_at(to), model.term_at(to), "{context}");
+            }
+        }
+        None
+    }
+
+    #[test]
+    fn bedrock_answers_like_the_reference_through_restarts_and_crashes() {
+        let mut accepted = std::collections::BTreeMap::new();
+        for seed in 1..=40u64 {
+            let medium = MemMedium::new();
+            let mut real = BedrockStorage::open_on(medium.clone(), Durability::Fsync).unwrap();
+            real.store.set_compaction_threshold(Some(3000));
+            let mut model = Model::default();
+            let mut rng = Rng(seed.wrapping_mul(0x9e37_79b9_7f4a_7c15) | 1);
+            for step in 0..400 {
+                let context = format!("seed {seed} step {step}");
+                if let Some(call) = one_call(&mut rng, &mut real, &mut model, &context) {
+                    *accepted.entry(call).or_insert(0) += 1;
+                }
+                match rng.below(25) {
+                    0 => real = real.reopen().unwrap(),
+                    1 => {
+                        drop(real);
+                        medium.crash();
+                        real = BedrockStorage::open_on(medium.clone(), Durability::Fsync).unwrap();
+                    }
+                    2 => real.store.compact().unwrap(),
+                    _ => {}
+                }
+                real.store.set_compaction_threshold(Some(3000));
+                same_view(&real, &model, &context);
+            }
+        }
+        for call in ["append", "truncate", "snapshot"] {
+            assert!(
+                accepted.get(call).copied().unwrap_or(0) >= 200,
+                "{call}: {accepted:?}"
+            );
+        }
+    }
+}
