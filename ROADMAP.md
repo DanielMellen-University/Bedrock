@@ -26,8 +26,8 @@ Indexes, joins, aggregates, one writer with many readers, docs, v1.0.
 
 Done when join and GROUP BY queries give correct results while readers run alongside a writer.
 
-## Later. MVCC
+## Later. MVCC (done)
 
-Stretch item after the main milestones.
+Snapshot reads through page versions, in `bedrock::mvcc`.
 
 Done when a reader keeps seeing its snapshot while a writer commits newer rows.
