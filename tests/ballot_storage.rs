@@ -476,6 +476,167 @@ fn run(from: u64, to: u64, term: u64) -> Vec<Entry> {
     (from..=to).map(|i| entry(i, term)).collect()
 }
 
+fn fresh_store_has_term_zero_and_no_vote<S: Storage>(store: S) {
+    assert_eq!(store.hard_state().unwrap(), HardState::default());
+    assert_eq!(store.hard_state().unwrap().term, Term::ZERO);
+    assert_eq!(store.hard_state().unwrap().voted_for, None);
+}
+
+fn saved_hard_state_reads_back<S: Storage>(mut store: S) {
+    let state = HardState {
+        term: Term::new(3),
+        voted_for: Some(NodeId::new(2)),
+    };
+    store.save_hard_state(state).unwrap();
+    assert_eq!(store.hard_state().unwrap(), state);
+
+    let cleared = HardState {
+        term: Term::new(4),
+        voted_for: None,
+    };
+    store.save_hard_state(cleared).unwrap();
+    assert_eq!(store.hard_state().unwrap(), cleared);
+}
+
+fn fresh_store_has_an_empty_log<S: Storage>(store: S) {
+    assert_eq!(store.first_index().unwrap(), idx(1));
+    assert_eq!(store.last_index().unwrap(), LogIndex::ZERO);
+    assert_eq!(store.entries(idx(1), idx(1)).unwrap(), Vec::new());
+}
+
+fn appended_entries_read_back_in_order<S: Storage>(mut store: S) {
+    store.append(&run(1, 3, 1)).unwrap();
+    store.append(&run(4, 5, 2)).unwrap();
+    assert_eq!(store.first_index().unwrap(), idx(1));
+    assert_eq!(store.last_index().unwrap(), idx(5));
+
+    let mut all = run(1, 3, 1);
+    all.extend(run(4, 5, 2));
+    assert_eq!(store.entries(idx(1), idx(6)).unwrap(), all);
+    assert_eq!(store.entries(idx(2), idx(4)).unwrap(), all[1..3].to_vec());
+}
+
+fn append_with_a_gap_is_rejected<S: Storage>(mut store: S) {
+    store.append(&run(1, 2, 1)).unwrap();
+    assert_eq!(
+        store.append(&[entry(4, 1)]),
+        Err(StorageError::NotContiguous {
+            expected: idx(3),
+            got: idx(4),
+        })
+    );
+    assert_eq!(
+        store.append(&[entry(3, 1), entry(5, 1)]),
+        Err(StorageError::NotContiguous {
+            expected: idx(4),
+            got: idx(5),
+        })
+    );
+    assert_eq!(store.last_index().unwrap(), idx(2));
+}
+
+fn reading_past_the_end_is_an_error<S: Storage>(mut store: S) {
+    store.append(&run(1, 2, 1)).unwrap();
+    assert_eq!(
+        store.entries(idx(1), idx(4)),
+        Err(StorageError::Unavailable { index: idx(3) })
+    );
+}
+
+fn reading_index_zero_is_an_error<S: Storage>(store: S) {
+    assert_eq!(
+        store.entries(LogIndex::ZERO, idx(1)),
+        Err(StorageError::Compacted {
+            index: LogIndex::ZERO
+        })
+    );
+}
+
+fn term_at_reports_each_entry_term<S: Storage>(mut store: S) {
+    assert_eq!(store.term_at(LogIndex::ZERO).unwrap(), Term::ZERO);
+    store.append(&run(1, 2, 1)).unwrap();
+    store.append(&run(3, 3, 4)).unwrap();
+    assert_eq!(store.term_at(LogIndex::ZERO).unwrap(), Term::ZERO);
+    assert_eq!(store.term_at(idx(2)).unwrap(), Term::new(1));
+    assert_eq!(store.term_at(idx(3)).unwrap(), Term::new(4));
+    assert_eq!(
+        store.term_at(idx(4)),
+        Err(StorageError::Unavailable { index: idx(4) })
+    );
+}
+
+fn append_with_a_lower_term_is_rejected<S: Storage>(mut store: S) {
+    store.append(&run(1, 2, 3)).unwrap();
+    assert_eq!(
+        store.append(&[entry(3, 2)]),
+        Err(StorageError::TermWentBack {
+            index: idx(3),
+            term: Term::new(2),
+            previous: Term::new(3),
+        })
+    );
+    assert_eq!(store.last_index().unwrap(), idx(2));
+    store.append(&[entry(3, 3), entry(4, 5)]).unwrap();
+    assert_eq!(store.last_index().unwrap(), idx(4));
+}
+
+fn truncate_drops_the_tail_and_allows_new_entries<S: Storage>(mut store: S) {
+    store.append(&run(1, 5, 1)).unwrap();
+    store.truncate_from(idx(3)).unwrap();
+    assert_eq!(store.last_index().unwrap(), idx(2));
+    assert_eq!(store.entries(idx(1), idx(3)).unwrap(), run(1, 2, 1));
+
+    store.append(&run(3, 4, 2)).unwrap();
+    assert_eq!(store.term_at(idx(3)).unwrap(), Term::new(2));
+    assert_eq!(store.last_index().unwrap(), idx(4));
+}
+
+fn truncate_at_the_end_changes_nothing<S: Storage>(mut store: S) {
+    store.append(&run(1, 2, 1)).unwrap();
+    store.truncate_from(idx(3)).unwrap();
+    assert_eq!(store.entries(idx(1), idx(3)).unwrap(), run(1, 2, 1));
+    assert_eq!(
+        store.truncate_from(idx(4)),
+        Err(StorageError::Unavailable { index: idx(4) })
+    );
+}
+
+macro_rules! storage_suite {
+    ($backend:ident, |$dir:ident| $make:expr, [$($check:ident),* $(,)?]) => {
+        mod $backend {
+            $(
+                #[test]
+                fn $check() {
+                    let temp = crate::TempDir::new(stringify!($check));
+                    let $dir = temp.path();
+                    super::$check($make);
+                }
+            )*
+        }
+    };
+}
+
+macro_rules! both_backends {
+    ([$($check:ident),* $(,)?]) => {
+        storage_suite!(memory, |_dir| crate::BedrockStorage::in_memory(), [$($check),*]);
+        storage_suite!(file, |dir| crate::BedrockStorage::open(dir).unwrap(), [$($check),*]);
+    };
+}
+
+both_backends!([
+    fresh_store_has_term_zero_and_no_vote,
+    saved_hard_state_reads_back,
+    fresh_store_has_an_empty_log,
+    appended_entries_read_back_in_order,
+    append_with_a_gap_is_rejected,
+    reading_past_the_end_is_an_error,
+    reading_index_zero_is_an_error,
+    term_at_reports_each_entry_term,
+    append_with_a_lower_term_is_rejected,
+    truncate_drops_the_tail_and_allows_new_entries,
+    truncate_at_the_end_changes_nothing,
+]);
+
 #[test]
 fn every_command_survives_the_payload_encoding() {
     let commands = [
