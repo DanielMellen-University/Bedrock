@@ -98,6 +98,21 @@ impl State {
     pub fn apply_append(&mut self, entries: &[LogEntry]) {
         self.log.extend_from_slice(entries);
     }
+
+    pub fn check_truncate(&self, index: u64) -> Result<()> {
+        if index <= self.offset {
+            return Err(RaftLogError::Compacted { index });
+        }
+        if index > self.last_index() + 1 {
+            return Err(RaftLogError::Unavailable { index });
+        }
+        Ok(())
+    }
+
+    pub fn apply_truncate(&mut self, index: u64) {
+        let keep = self.position(index);
+        self.log.truncate(keep);
+    }
 }
 
 #[cfg(test)]
@@ -155,6 +170,35 @@ pub(crate) mod tests {
         assert_eq!(
             state.term_at(u64::MAX),
             Err(RaftLogError::Unavailable { index: u64::MAX })
+        );
+    }
+
+    #[test]
+    fn truncating_drops_the_tail_and_allows_new_entries() {
+        let mut state = with_log(&run(1, 5, 1));
+        state.check_truncate(3).unwrap();
+        state.apply_truncate(3);
+        assert_eq!(state.last_index(), 2);
+        assert_eq!(state.entries(1, 3), Ok(run(1, 2, 1)));
+        let more = run(3, 4, 2);
+        state.check_append(&more).unwrap();
+        state.apply_append(&more);
+        assert_eq!(state.term_at(3), Ok(2));
+    }
+
+    #[test]
+    fn truncating_at_the_end_changes_nothing_and_past_it_fails() {
+        let mut state = with_log(&run(1, 2, 1));
+        assert_eq!(state.check_truncate(3), Ok(()));
+        state.apply_truncate(3);
+        assert_eq!(state.entries(1, 3), Ok(run(1, 2, 1)));
+        assert_eq!(
+            state.check_truncate(4),
+            Err(RaftLogError::Unavailable { index: 4 })
+        );
+        assert_eq!(
+            state.check_truncate(0),
+            Err(RaftLogError::Compacted { index: 0 })
         );
     }
 
