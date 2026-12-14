@@ -9,6 +9,20 @@ Bedrock is a small relational database written in Rust that you link into a prog
 - [DESIGN.md](DESIGN.md) explains the locked decisions and how the pieces fit together.
 - [ROADMAP.md](ROADMAP.md) lists the milestones.
 - [BACKLOG.md](BACKLOG.md) is the ranked list of features to build.
+- [CHANGELOG.md](CHANGELOG.md) lists what changed in each version.
+
+## Features
+
+- One database file made of fixed 4 KiB pages, with a buffer pool that caches pages in memory.
+- B-tree for secondary indexes, with lookup, range scans, insert, delete and rebalancing.
+- Write-ahead log, crash recovery and checkpoints as a lower level API (see [Known limits](#known-limits)).
+- SQL: CREATE and DROP TABLE, INSERT, SELECT with WHERE, UPDATE and DELETE, with INTEGER, REAL, TEXT and BLOB columns and PRIMARY KEY, UNIQUE and NOT NULL checks.
+- Secondary and UNIQUE indexes, with index lookups for WHERE conditions and EXPLAIN.
+- INNER, LEFT and CROSS JOIN, aggregates with GROUP BY and HAVING, ORDER BY, LIMIT and OFFSET.
+- Command-line shell with .tables, .schema, .timer and CSV import.
+- One writer and many readers from several threads, and snapshot reads (MVCC) where a reader keeps its snapshot while the writer commits newer rows.
+- Raft storage layer for [Ballot](https://github.com/DanielMellen-University/Ballot).
+- Only the Rust standard library, no crates.
 
 ## Quick start
 
