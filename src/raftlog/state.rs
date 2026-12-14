@@ -7,9 +7,10 @@
 
 use std::collections::BTreeMap;
 
+use super::record::Record;
 use super::{HardState, LogEntry, RaftLogError, Result, Snapshot};
 
-#[derive(Debug, Default)]
+#[derive(Debug, Default, PartialEq, Eq)]
 pub(crate) struct State {
     hard_state: HardState,
     /// Entries in order. `log[0]` is at index `offset + 1`.
@@ -23,6 +24,57 @@ pub(crate) struct State {
 }
 
 impl State {
+    /// Fails without changing anything when `record` can't be applied now.
+    pub fn check(&self, record: &Record) -> Result<()> {
+        match record {
+            Record::HardState(_)
+            | Record::KvPut { .. }
+            | Record::KvDelete { .. }
+            | Record::KvReplace(_) => Ok(()),
+            Record::Append(entries) => self.check_append(entries),
+            Record::TruncateFrom(index) => self.check_truncate(*index),
+            Record::Snapshot(snapshot) => self.check_snapshot(snapshot),
+        }
+    }
+
+    /// Applies a record that `check` accepted.
+    pub fn apply(&mut self, record: &Record) {
+        match record {
+            Record::HardState(state) => self.set_hard_state(*state),
+            Record::Append(entries) => self.apply_append(entries),
+            Record::TruncateFrom(index) => self.apply_truncate(*index),
+            Record::Snapshot(snapshot) => self.apply_snapshot(snapshot.clone()),
+            Record::KvPut { key, value } => self.apply_kv_put(key, value),
+            Record::KvDelete { key } => self.apply_kv_delete(key),
+            Record::KvReplace(pairs) => self.apply_kv_replace(pairs),
+        }
+    }
+
+    /// Checks and applies one record read back from the journal.
+    pub fn replay(&mut self, record: &Record) -> Result<()> {
+        self.check(record)?;
+        self.apply(record);
+        Ok(())
+    }
+
+    /// The shortest list of records that rebuilds this state from nothing.
+    pub fn records(&self) -> Vec<Record> {
+        let mut records = Vec::new();
+        if self.hard_state != HardState::default() {
+            records.push(Record::HardState(self.hard_state));
+        }
+        if let Some(snapshot) = &self.snapshot {
+            records.push(Record::Snapshot(snapshot.clone()));
+        }
+        if !self.log.is_empty() {
+            records.push(Record::Append(self.log.clone()));
+        }
+        if !self.kv.is_empty() {
+            records.push(Record::KvReplace(self.kv_pairs()));
+        }
+        records
+    }
+
     pub fn hard_state(&self) -> HardState {
         self.hard_state
     }
@@ -350,6 +402,59 @@ pub(crate) mod tests {
         state.apply_kv_replace(&[(b"new".to_vec(), b"y".to_vec())]);
         assert_eq!(state.kv_get(b"old"), None);
         assert_eq!(state.kv_pairs().len(), 1);
+    }
+
+    #[test]
+    fn records_dispatch_to_the_matching_change() {
+        let mut state = State::default();
+        let records = [
+            Record::HardState(HardState {
+                term: 2,
+                voted_for: Some(1),
+            }),
+            Record::Append(run(1, 4, 2)),
+            Record::TruncateFrom(4),
+            Record::KvPut {
+                key: b"k".to_vec(),
+                value: b"v".to_vec(),
+            },
+            Record::Snapshot(snap(2, 2)),
+        ];
+        for record in &records {
+            state.replay(record).unwrap();
+        }
+        assert_eq!(state.hard_state().term, 2);
+        assert_eq!((state.first_index(), state.last_index()), (3, 3));
+        assert_eq!(state.kv_get(b"k"), Some(b"v".to_vec()));
+        assert_eq!(
+            state.replay(&Record::Append(run(9, 9, 2))),
+            Err(RaftLogError::NotContiguous {
+                expected: 4,
+                got: 9
+            })
+        );
+    }
+
+    #[test]
+    fn replaying_the_rebuild_records_gives_the_same_state() {
+        let mut state = State::default();
+        state.apply(&Record::HardState(HardState {
+            term: 5,
+            voted_for: None,
+        }));
+        state.apply(&Record::Append(run(1, 3, 1)));
+        state.apply(&Record::Append(run(4, 8, 4)));
+        state.apply(&Record::Snapshot(snap(5, 4)));
+        state.apply(&Record::KvPut {
+            key: b"a".to_vec(),
+            value: b"1".to_vec(),
+        });
+        let mut rebuilt = State::default();
+        for record in state.records() {
+            rebuilt.replay(&record).unwrap();
+        }
+        assert_eq!(rebuilt, state);
+        assert_eq!(State::default().records(), vec![]);
     }
 
     #[test]
