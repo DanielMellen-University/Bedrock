@@ -16,11 +16,15 @@
 //! snapshot can read it, so with no snapshots open the store is empty.
 
 use std::{
-    collections::BTreeMap,
+    collections::{BTreeMap, HashMap},
+    io,
     sync::{Arc, RwLock, RwLockReadGuard, RwLockWriteGuard},
 };
 
-use crate::catalog::Catalog;
+use crate::{catalog::Catalog, pager::PAGE_SIZE};
+
+/// One page image.
+pub type Page = [u8; PAGE_SIZE];
 
 /// A commit timestamp. Commit `n` is the `n`th commit since the database was
 /// opened; timestamp 0 is the state the file was opened with.
@@ -40,6 +44,26 @@ struct Inner {
     head: Arc<Head>,
     /// Open snapshots by timestamp, with how many share each one.
     active: BTreeMap<Timestamp, usize>,
+    /// Saved images of committed pages, by page number, each with the
+    /// timestamp of the commit that replaced it, oldest first.
+    images: HashMap<u64, Vec<(Timestamp, Box<Page>)>>,
+    /// Images of pages the open write changed, as the last commit left them.
+    pending: HashMap<u64, Box<Page>>,
+}
+
+impl Inner {
+    /// The saved image a snapshot at `ts` reads for this page, if the file
+    /// no longer holds what it saw: the oldest image replaced after `ts`,
+    /// or else the image the open write saved.
+    fn image_for(&self, number: u64, ts: Timestamp) -> Option<&Page> {
+        if let Some(versions) = self.images.get(&number) {
+            let first_newer = versions.partition_point(|(replaced, _)| *replaced <= ts);
+            if let Some((_, image)) = versions.get(first_newer) {
+                return Some(image);
+            }
+        }
+        self.pending.get(&number).map(|image| &**image)
+    }
 }
 
 /// The shared state of one database's versions: the last commit, the open
@@ -57,6 +81,8 @@ impl VersionStore {
                 committed: 0,
                 head: Arc::new(head),
                 active: BTreeMap::new(),
+                images: HashMap::new(),
+                pending: HashMap::new(),
             }),
         }
     }
@@ -108,12 +134,61 @@ impl VersionStore {
         self.read().active.values().sum()
     }
 
-    /// Record a commit whose result is `head` and return its timestamp.
+    /// Record a commit whose result is `head` and return its timestamp. The
+    /// images the write saved become versions replaced at that timestamp.
     pub fn commit(&self, head: Head) -> Timestamp {
         let mut inner = self.write();
         inner.committed += 1;
+        let ts = inner.committed;
         inner.head = Arc::new(head);
-        inner.committed
+        for (number, image) in std::mem::take(&mut inner.pending) {
+            inner.images.entry(number).or_default().push((ts, image));
+        }
+        ts
+    }
+
+    /// Overwrite a page while no snapshot reads it. `write` is told whether
+    /// the page's current image still has to be saved; when it does, it
+    /// reads that image before writing and hands it back with the write's
+    /// result. Pages past the last commit's end are never saved, since no
+    /// snapshot can read them.
+    pub fn replace_page(
+        &self,
+        number: u64,
+        write: impl FnOnce(bool) -> (Option<Box<Page>>, io::Result<()>),
+    ) -> io::Result<()> {
+        let mut inner = self.write();
+        let save = number < inner.head.page_count && !inner.pending.contains_key(&number);
+        let (old, result) = write(save);
+        if save && let Some(old) = old {
+            inner.pending.insert(number, old);
+        }
+        result
+    }
+
+    /// Read a page as a snapshot at `ts` sees it into `out`: from a saved
+    /// image, or else through `read_file`, with no write in between.
+    pub fn read_page(
+        &self,
+        number: u64,
+        ts: Timestamp,
+        out: &mut Page,
+        read_file: impl FnOnce(&mut Page) -> io::Result<()>,
+    ) -> io::Result<()> {
+        let inner = self.read();
+        match inner.image_for(number, ts) {
+            Some(image) => {
+                out.copy_from_slice(image);
+                Ok(())
+            }
+            None => read_file(out),
+        }
+    }
+
+    /// How many page images are saved, for every page and version.
+    pub fn saved_images(&self) -> usize {
+        let inner = self.read();
+        inner.images.values().map(Vec::len).sum::<usize>() + inner.pending.len()
     }
 }
 
@@ -147,5 +222,71 @@ mod tests {
         assert_eq!(store.open_snapshots(), 0);
         assert_eq!(store.oldest_snapshot(), None);
         assert_eq!(store.committed(), 1);
+    }
+
+    /// A tiny "file" of pages with the store in front of it.
+    struct Fake {
+        store: VersionStore,
+        file: std::sync::Mutex<Vec<Box<Page>>>,
+    }
+
+    impl Fake {
+        fn new(pages: u8) -> Fake {
+            Fake {
+                store: VersionStore::new(head(u64::from(pages))),
+                file: std::sync::Mutex::new((0..pages).map(|b| Box::new([b; PAGE_SIZE])).collect()),
+            }
+        }
+
+        fn write(&self, number: u64, byte: u8) {
+            self.store
+                .replace_page(number, |save| {
+                    let mut file = self.file.lock().unwrap();
+                    let old = save.then(|| file[number as usize].clone());
+                    *file[number as usize] = [byte; PAGE_SIZE];
+                    (old, Ok(()))
+                })
+                .unwrap();
+        }
+
+        fn read(&self, number: u64, ts: Timestamp) -> u8 {
+            let mut out = [0; PAGE_SIZE];
+            self.store
+                .read_page(number, ts, &mut out, |out| {
+                    out.copy_from_slice(&*self.file.lock().unwrap()[number as usize]);
+                    Ok(())
+                })
+                .unwrap();
+            out[0]
+        }
+    }
+
+    #[test]
+    fn each_snapshot_reads_pages_as_of_its_commit() {
+        let fake = Fake::new(3);
+        let (t0, _) = fake.store.begin();
+        fake.write(1, 10);
+        fake.write(1, 11);
+        assert_eq!(fake.read(1, t0), 1, "an open write is not visible");
+        let t1 = fake.store.commit(head(3));
+        fake.write(1, 20);
+        fake.write(2, 21);
+        let t2 = fake.store.commit(head(3));
+        for (ts, page1, page2) in [(t0, 1, 2), (t1, 11, 2), (t2, 20, 21)] {
+            assert_eq!(fake.read(0, ts), 0);
+            assert_eq!(fake.read(1, ts), page1, "page 1 at {ts}");
+            assert_eq!(fake.read(2, ts), page2, "page 2 at {ts}");
+        }
+        assert_eq!(fake.store.saved_images(), 3);
+    }
+
+    #[test]
+    fn pages_past_the_last_commit_are_not_saved() {
+        let fake = Fake::new(2);
+        fake.file.lock().unwrap().push(Box::new([7; PAGE_SIZE]));
+        fake.write(2, 8);
+        assert_eq!(fake.store.saved_images(), 0);
+        fake.write(1, 9);
+        assert_eq!(fake.store.saved_images(), 1);
     }
 }
