@@ -30,6 +30,9 @@ struct MemDisk {
     current: Vec<u8>,
     /// What survives a crash: the contents at the last sync.
     durable: Vec<u8>,
+    fail_writes: bool,
+    fail_syncs: bool,
+    fail_replace: bool,
 }
 
 /// A journal held in memory.
@@ -59,6 +62,45 @@ impl MemMedium {
     /// The journal bytes as reads see them now.
     pub fn bytes(&self) -> Vec<u8> {
         lock(&self.disk).current.clone()
+    }
+
+    /// What would be left after a crash right now: the bytes at the last sync.
+    pub fn durable_bytes(&self) -> Vec<u8> {
+        lock(&self.disk).durable.clone()
+    }
+
+    /// Simulates a crash and restart. Everything written since the last
+    /// sync is lost.
+    pub fn crash(&self) {
+        self.crash_torn(0);
+    }
+
+    /// Simulates a crash where the disk got `kept` bytes of the unsynced
+    /// tail onto the platter before power went out, so the journal ends in a
+    /// partly written record.
+    pub fn crash_torn(&self, kept: usize) {
+        let mut disk = lock(&self.disk);
+        let synced = disk.durable.len();
+        let tail = disk.current.get(synced..).unwrap_or(&[]);
+        let keep = kept.min(tail.len());
+        let mut bytes = disk.durable.clone();
+        bytes.extend_from_slice(&disk.current[synced..synced + keep]);
+        disk.current = bytes;
+    }
+
+    /// Makes every write fail after it has stored half of its bytes.
+    pub fn set_fail_writes(&self, fail: bool) {
+        lock(&self.disk).fail_writes = fail;
+    }
+
+    /// Makes every sync fail.
+    pub fn set_fail_syncs(&self, fail: bool) {
+        lock(&self.disk).fail_syncs = fail;
+    }
+
+    /// Makes replacing the journal fail, leaving the old bytes in place.
+    pub fn set_fail_replace(&self, fail: bool) {
+        lock(&self.disk).fail_replace = fail;
     }
 
     /// Replaces the journal bytes, as if another process had written them.
@@ -92,6 +134,12 @@ impl LogIo for MemIo {
         if disk.current.len() < start + bytes.len() {
             disk.current.resize(start + bytes.len(), 0);
         }
+        if disk.fail_writes {
+            let half = bytes.len() / 2;
+            disk.current[start..start + half].copy_from_slice(&bytes[..half]);
+            disk.current.truncate(start + half);
+            return Err(io::Error::other("injected write failure"));
+        }
         disk.current[start..start + bytes.len()].copy_from_slice(bytes);
         Ok(())
     }
@@ -103,6 +151,9 @@ impl LogIo for MemIo {
 
     fn sync(&mut self) -> io::Result<()> {
         let mut disk = lock(&self.disk);
+        if disk.fail_syncs {
+            return Err(io::Error::other("injected sync failure"));
+        }
         disk.durable = disk.current.clone();
         Ok(())
     }
@@ -118,6 +169,9 @@ impl Medium for MemMedium {
     }
 
     fn replace_journal(&mut self, contents: &[u8]) -> io::Result<MemIo> {
+        if lock(&self.disk).fail_replace {
+            return Err(io::Error::other("injected replace failure"));
+        }
         self.set_bytes(contents.to_vec());
         self.open_journal()
     }
@@ -154,6 +208,48 @@ mod tests {
         let second = first.clone();
         first.open_journal().unwrap().write_at(0, b"x").unwrap();
         assert_eq!(second.bytes(), b"x");
+    }
+
+    #[test]
+    fn a_crash_loses_what_was_not_synced() {
+        let mut medium = MemMedium::new();
+        let mut io = medium.open_journal().unwrap();
+        io.write_at(0, b"kept").unwrap();
+        io.sync().unwrap();
+        io.write_at(4, b" lost").unwrap();
+        assert_eq!(medium.durable_bytes(), b"kept");
+        medium.crash();
+        assert_eq!(medium.bytes(), b"kept");
+    }
+
+    #[test]
+    fn a_torn_crash_keeps_part_of_the_unsynced_tail() {
+        let mut medium = MemMedium::new();
+        let mut io = medium.open_journal().unwrap();
+        io.write_at(0, b"kept").unwrap();
+        io.sync().unwrap();
+        io.write_at(4, b" lost").unwrap();
+        medium.crash_torn(2);
+        assert_eq!(medium.bytes(), b"kept l");
+        medium.crash_torn(100);
+        assert_eq!(medium.bytes(), b"kept l");
+    }
+
+    #[test]
+    fn injected_failures_leave_a_half_write_or_nothing() {
+        let mut medium = MemMedium::new();
+        let mut io = medium.open_journal().unwrap();
+        io.write_at(0, b"abcd").unwrap();
+        medium.set_fail_writes(true);
+        assert!(io.write_at(4, b"efgh").is_err());
+        assert_eq!(medium.bytes(), b"abcdef");
+        medium.set_fail_writes(false);
+        medium.set_fail_syncs(true);
+        assert!(io.sync().is_err());
+        assert_eq!(medium.durable_bytes(), b"");
+        medium.set_fail_replace(true);
+        assert!(medium.replace_journal(b"new").is_err());
+        assert_eq!(medium.bytes(), b"abcdef");
     }
 
     #[test]
