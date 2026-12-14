@@ -342,3 +342,77 @@ fn concurrent_readers_never_see_half_a_transfer() {
     }
     assert_eq!(db.saved_versions(), 0);
 }
+
+/// A small seeded generator so failures repeat.
+struct Rng(u64);
+
+impl Rng {
+    fn next(&mut self) -> u64 {
+        self.0 ^= self.0 << 13;
+        self.0 ^= self.0 >> 7;
+        self.0 ^= self.0 << 17;
+        self.0
+    }
+
+    fn below(&mut self, n: u64) -> i64 {
+        (self.next() % n) as i64
+    }
+}
+
+#[test]
+fn collection_never_drops_a_version_an_open_snapshot_reads() {
+    for seed in 1..=6u64 {
+        let temp = TempDir::new();
+        let db = MvccDatabase::create(temp.db()).unwrap();
+        db.execute_sql(
+            "CREATE TABLE t (id INTEGER, tag TEXT, n INTEGER); CREATE INDEX t_tag ON t (tag)",
+        )
+        .unwrap();
+        let mut rng = Rng(seed.wrapping_mul(0x9E37_79B9_7F4A_7C15));
+        let queries = [
+            "SELECT id, tag, n FROM t ORDER BY id, tag, n",
+            "SELECT tag, COUNT(*), SUM(n) FROM t GROUP BY tag ORDER BY tag",
+            "SELECT id FROM t WHERE tag = 'k3' ORDER BY id, n",
+        ];
+        let mut open: Vec<(Snapshot, Vec<Vec<Vec<Value>>>)> = Vec::new();
+        for step in 0..120 {
+            let sql = match rng.below(4) {
+                0 | 1 => {
+                    let values: Vec<String> = (0..1 + rng.below(30))
+                        .map(|_| format!("({}, 'k{}', {})", rng.below(500), rng.below(8), step))
+                        .collect();
+                    format!("INSERT INTO t VALUES {}", values.join(", "))
+                }
+                2 => format!(
+                    "UPDATE t SET n = n + 1, tag = 'k{}' WHERE id % 7 = {}",
+                    rng.below(8),
+                    rng.below(7)
+                ),
+                _ => format!("DELETE FROM t WHERE id % 11 = {}", rng.below(11)),
+            };
+            db.execute_sql(&sql).unwrap();
+            if rng.below(3) == 0 {
+                let snapshot = db.snapshot().unwrap();
+                let seen = queries.iter().map(|q| read(&snapshot, q)).collect();
+                open.push((snapshot, seen));
+            }
+            if !open.is_empty() && rng.below(4) == 0 {
+                let at = rng.below(open.len() as u64) as usize;
+                open.swap_remove(at);
+            }
+            for (snapshot, seen) in &open {
+                for (query, expected) in queries.iter().zip(seen) {
+                    assert_eq!(
+                        &read(snapshot, query),
+                        expected,
+                        "seed {seed} step {step} snapshot {} {query}",
+                        snapshot.timestamp()
+                    );
+                }
+            }
+        }
+        assert!(db.saved_versions() > 0 || open.is_empty());
+        open.clear();
+        assert_eq!(db.saved_versions(), 0, "seed {seed}");
+    }
+}
