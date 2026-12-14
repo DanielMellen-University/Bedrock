@@ -125,6 +125,25 @@ impl Pager {
         Ok(number)
     }
 
+    /// Drop every page from `page_count` on, shrinking the file. Used to
+    /// throw away pages a rolled back transaction appended. Asking for more
+    /// pages than the file holds is an error.
+    pub fn truncate(&mut self, page_count: u64) -> io::Result<()> {
+        if page_count > self.page_count {
+            return Err(io::Error::new(
+                io::ErrorKind::InvalidInput,
+                "cannot truncate to more pages than the file holds",
+            ));
+        }
+        let len = page_offset(page_count)?;
+        self.file
+            .get_mut()
+            .unwrap_or_else(|poison| poison.into_inner())
+            .set_len(len)?;
+        self.page_count = page_count;
+        Ok(())
+    }
+
     fn existing_offset(&self, number: u64) -> io::Result<u64> {
         if number >= self.page_count {
             return Err(io::Error::new(
@@ -197,6 +216,29 @@ mod tests {
         fn drop(&mut self) {
             let _ = fs::remove_dir_all(&self.0);
         }
+    }
+
+    #[test]
+    fn truncate_drops_trailing_pages_and_survives_reopen() {
+        let temp = TempDir::new();
+        let mut pager = Pager::create(temp.db()).unwrap();
+        for byte in 0..4u8 {
+            pager.append_page(&[byte; PAGE_SIZE]).unwrap();
+        }
+        pager.truncate(2).unwrap();
+        assert_eq!(pager.page_count(), 2);
+        let mut page = [0; PAGE_SIZE];
+        assert!(pager.read_page(2, &mut page).is_err());
+        assert!(pager.truncate(3).is_err());
+        assert_eq!(pager.append_page(&[9; PAGE_SIZE]).unwrap(), 2);
+        pager.sync().unwrap();
+        drop(pager);
+        let pager = Pager::open(temp.db()).unwrap();
+        assert_eq!(pager.page_count(), 3);
+        pager.read_page(1, &mut page).unwrap();
+        assert_eq!(page, [1; PAGE_SIZE]);
+        pager.read_page(2, &mut page).unwrap();
+        assert_eq!(page, [9; PAGE_SIZE]);
     }
 
     #[test]
