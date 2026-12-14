@@ -2,7 +2,7 @@
 
 **Version 1.0.0.**
 
-Bedrock is a small relational database written in Rust that you link into a program, the way SQLite works, plus a command-line shell for typing SQL. Data lives in one file on disk, stored in fixed 4 KiB pages with a B-tree for indexes and a write-ahead log for crash recovery. Bedrock uses only the Rust standard library and has no dependencies. It will also become the storage layer for [Ballot](https://github.com/DanielMellen-University/Ballot), a Raft key-value store.
+Bedrock is a small relational database written in Rust that you link into a program, the way SQLite works, plus a command-line shell for typing SQL. Data lives in one file on disk, stored in fixed 4 KiB pages with a B-tree for indexes. It includes a write-ahead log and crash recovery as a lower level API; SQL writes do not go through the log yet (see [Known limits](#known-limits)). Bedrock uses only the Rust standard library and has no dependencies. It will also become the storage layer for [Ballot](https://github.com/DanielMellen-University/Ballot), a Raft key-value store.
 
 - [Quick start](#quick-start) builds the shell and runs a first session.
 - [Benchmarks](#benchmarks) has insert and lookup numbers.
@@ -26,7 +26,7 @@ Bedrock is a small relational database written in Rust that you link into a prog
 
 ## Quick start
 
-You need Git and a recent stable Rust toolchain (edition 2024, so Rust 1.85 or newer). If you do not have Rust, install it from [rustup.rs](https://rustup.rs).
+You need Git and a recent stable Rust toolchain (Rust 1.87 or newer; it uses `is_multiple_of`, which is stable since 1.87). If you do not have Rust, install it from [rustup.rs](https://rustup.rs).
 
 Clone and build:
 
