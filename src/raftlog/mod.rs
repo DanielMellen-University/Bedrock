@@ -5,6 +5,8 @@
 //! Entries are opaque byte payloads, so the layer knows nothing about the
 //! caller's types.
 
+mod error;
 mod types;
 
+pub use error::{RaftLogError, Result};
 pub use types::{HardState, LogEntry, Snapshot, SnapshotMeta};
