@@ -4,5 +4,5 @@ version = "1.0.0"
 edition = "2024"
 description = "An embedded relational database engine in Rust with a B-tree, a write-ahead log and a small SQL shell"
 license = "MIT"
-
-[dependencies]
+repository = "https://github.com/DanielMellen-University/Bedrock"
+readme = "README.md"
