@@ -16,5 +16,5 @@ mod record;
 mod types;
 
 pub use error::{RaftLogError, Result};
-pub use medium::{Medium, MemIo, MemMedium};
+pub use medium::{FileMedium, Medium, MemIo, MemMedium};
 pub use types::{HardState, LogEntry, Snapshot, SnapshotMeta};

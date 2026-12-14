@@ -6,7 +6,9 @@
 //! [`MemMedium`] keeps it in memory and can simulate a crash, which is how
 //! the recovery paths are tested.
 
-use std::io;
+use std::fs::{self, File, OpenOptions};
+use std::io::{self, Write};
+use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex, MutexGuard};
 
 use crate::wal::LogIo;
@@ -177,9 +179,124 @@ impl Medium for MemMedium {
     }
 }
 
+/// A journal in one file, `raftlog`, inside a directory.
+///
+/// Replacing the journal writes `raftlog.tmp`, syncs it, renames it over the
+/// journal and syncs the directory, so a crash leaves one whole file. A
+/// leftover `raftlog.tmp` from a crash is deleted on open.
+#[derive(Debug, Clone)]
+pub struct FileMedium {
+    dir: PathBuf,
+}
+
+const JOURNAL_FILE: &str = "raftlog";
+const TEMP_FILE: &str = "raftlog.tmp";
+
+impl FileMedium {
+    /// Uses `dir`, creating it when missing.
+    pub fn new(dir: impl Into<PathBuf>) -> io::Result<Self> {
+        let dir = dir.into();
+        fs::create_dir_all(&dir)?;
+        Ok(FileMedium { dir })
+    }
+
+    /// The directory holding the journal.
+    pub fn dir(&self) -> &Path {
+        &self.dir
+    }
+
+    /// Path of the journal file.
+    pub fn journal_path(&self) -> PathBuf {
+        self.dir.join(JOURNAL_FILE)
+    }
+
+    fn open_file(&self) -> io::Result<File> {
+        OpenOptions::new()
+            .read(true)
+            .write(true)
+            .create(true)
+            .truncate(false)
+            .open(self.journal_path())
+    }
+}
+
+impl Medium for FileMedium {
+    type Io = File;
+
+    fn open_journal(&mut self) -> io::Result<File> {
+        match fs::remove_file(self.dir.join(TEMP_FILE)) {
+            Err(error) if error.kind() != io::ErrorKind::NotFound => return Err(error),
+            _ => {}
+        }
+        self.open_file()
+    }
+
+    fn replace_journal(&mut self, contents: &[u8]) -> io::Result<File> {
+        let temp = self.dir.join(TEMP_FILE);
+        let mut file = File::create(&temp)?;
+        file.write_all(contents)?;
+        file.sync_all()?;
+        drop(file);
+        fs::rename(&temp, self.journal_path())?;
+        File::open(&self.dir)?.sync_all()?;
+        self.open_file()
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    struct TempDir(PathBuf);
+
+    impl TempDir {
+        fn new(name: &str) -> Self {
+            let path =
+                std::env::temp_dir().join(format!("bedrock-raftlog-{name}-{}", std::process::id()));
+            let _ = fs::remove_dir_all(&path);
+            TempDir(path)
+        }
+    }
+
+    impl Drop for TempDir {
+        fn drop(&mut self) {
+            let _ = fs::remove_dir_all(&self.0);
+        }
+    }
+
+    #[test]
+    fn a_file_medium_creates_its_directory_and_journal() {
+        let temp = TempDir::new("create");
+        let mut medium = FileMedium::new(temp.0.join("nested")).unwrap();
+        let mut io = medium.open_journal().unwrap();
+        io.write_at(0, b"abc").unwrap();
+        io.sync().unwrap();
+        assert_eq!(fs::read(medium.journal_path()).unwrap(), b"abc");
+    }
+
+    #[test]
+    fn replacing_a_file_journal_leaves_only_the_new_file() {
+        let temp = TempDir::new("replace");
+        let mut medium = FileMedium::new(&temp.0).unwrap();
+        medium
+            .open_journal()
+            .unwrap()
+            .write_at(0, b"old old")
+            .unwrap();
+        let mut io = medium.replace_journal(b"new").unwrap();
+        assert_eq!(io.size().unwrap(), 3);
+        assert_eq!(fs::read(medium.journal_path()).unwrap(), b"new");
+        assert!(!temp.0.join("raftlog.tmp").exists());
+    }
+
+    #[test]
+    fn a_leftover_temp_file_is_removed_on_open() {
+        let temp = TempDir::new("leftover");
+        let mut medium = FileMedium::new(&temp.0).unwrap();
+        fs::write(temp.0.join("raftlog.tmp"), b"half written").unwrap();
+        medium.open_journal().unwrap();
+        assert!(!temp.0.join("raftlog.tmp").exists());
+    }
 
     #[test]
     fn a_new_medium_opens_empty() {
