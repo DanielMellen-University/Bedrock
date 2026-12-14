@@ -203,6 +203,17 @@ impl<M: Medium> RaftStore<M> {
         }
         self.commit(Record::Append(entries.to_vec()))
     }
+
+    /// Removes the entry at `index` and everything after it. A follower does
+    /// this when its log disagrees with the leader's. Entries inside the
+    /// snapshot can't be removed. Truncating just past the end does nothing.
+    pub fn truncate_from(&mut self, index: u64) -> Result<()> {
+        self.state.check_truncate(index)?;
+        if index > self.state.last_index() {
+            return Ok(());
+        }
+        self.commit(Record::TruncateFrom(index))
+    }
 }
 
 #[cfg(test)]
@@ -243,6 +254,38 @@ mod tests {
         let mut want = run(2, 3, 1);
         want.extend(run(4, 4, 3));
         assert_eq!(store.entries(2, 5).unwrap(), want);
+    }
+
+    #[test]
+    fn truncation_survives_a_reopen_and_new_entries_replace_the_tail() {
+        let medium = MemMedium::new();
+        let mut store = open(&medium);
+        store.append(&run(1, 5, 1)).unwrap();
+        store.truncate_from(3).unwrap();
+        store.append(&run(3, 4, 2)).unwrap();
+        drop(store);
+        let store = open(&medium);
+        let mut want = run(1, 2, 1);
+        want.extend(run(3, 4, 2));
+        assert_eq!(store.entries(1, 5).unwrap(), want);
+    }
+
+    #[test]
+    fn truncating_past_the_end_writes_nothing_and_beyond_it_fails() {
+        let medium = MemMedium::new();
+        let mut store = open(&medium);
+        store.append(&run(1, 2, 1)).unwrap();
+        let before = medium.bytes();
+        store.truncate_from(3).unwrap();
+        assert_eq!(medium.bytes(), before);
+        assert_eq!(
+            store.truncate_from(4),
+            Err(RaftLogError::Unavailable { index: 4 })
+        );
+        assert_eq!(
+            store.truncate_from(0),
+            Err(RaftLogError::Compacted { index: 0 })
+        );
     }
 
     #[test]
