@@ -14,6 +14,25 @@
 //!
 //! Saved images live in memory only. An image is dropped as soon as no open
 //! snapshot can read it, so with no snapshots open the store is empty.
+//!
+//! ```
+//! # let dir = std::env::temp_dir().join(format!("bedrock-mvcc-doc-{}", std::process::id()));
+//! # let _ = std::fs::remove_dir_all(&dir);
+//! # std::fs::create_dir(&dir).unwrap();
+//! # let path = dir.join("doc.db");
+//! use bedrock::mvcc::MvccDatabase;
+//!
+//! let db = MvccDatabase::create(&path).unwrap();
+//! db.execute_sql("CREATE TABLE t (id INTEGER); INSERT INTO t VALUES (1), (2)").unwrap();
+//! let reader = db.snapshot().unwrap();
+//! db.execute_sql("INSERT INTO t VALUES (3); DELETE FROM t WHERE id = 1").unwrap();
+//! assert_eq!(reader.query("SELECT id FROM t").unwrap().rows.len(), 2);
+//! assert_eq!(db.query("SELECT id FROM t").unwrap().rows.len(), 2);
+//! assert_eq!(db.query("SELECT id FROM t WHERE id = 3").unwrap().rows.len(), 1);
+//! # drop(reader);
+//! # drop(db);
+//! # let _ = std::fs::remove_dir_all(&dir);
+//! ```
 
 use std::{
     collections::{BTreeMap, HashMap},
