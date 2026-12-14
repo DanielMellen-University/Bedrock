@@ -4,7 +4,13 @@
 use std::{
     fs,
     path::PathBuf,
-    sync::atomic::{AtomicUsize, Ordering},
+    sync::{
+        Arc,
+        atomic::{AtomicBool, AtomicUsize, Ordering},
+        mpsc,
+    },
+    thread,
+    time::Duration,
 };
 
 use bedrock::{
@@ -200,4 +206,139 @@ fn indexed_lookups_and_joins_read_the_snapshot_too() {
             vec![text("cy"), text("third")],
         ]
     );
+}
+
+const PATIENCE: Duration = Duration::from_secs(20);
+
+#[test]
+fn a_reader_does_not_wait_for_an_open_write() {
+    let temp = TempDir::new();
+    let db = Arc::new(accounts(&temp));
+    let (opened, wait_opened) = mpsc::channel();
+    let (finish, wait_finish) = mpsc::channel::<()>();
+    let writer = {
+        let db = Arc::clone(&db);
+        thread::spawn(move || {
+            let mut tx = db.begin_write();
+            tx.execute_sql("UPDATE accounts SET balance = 0").unwrap();
+            opened.send(()).unwrap();
+            wait_finish.recv().unwrap();
+            tx.commit()
+        })
+    };
+    wait_opened.recv_timeout(PATIENCE).unwrap();
+    let (answer, wait_answer) = mpsc::channel();
+    let reader = {
+        let db = Arc::clone(&db);
+        thread::spawn(move || {
+            let snapshot = db.snapshot().unwrap();
+            answer
+                .send(read(&snapshot, "SELECT SUM(balance) FROM accounts"))
+                .unwrap();
+        })
+    };
+    let seen = wait_answer
+        .recv_timeout(PATIENCE)
+        .expect("the reader finished while the write was still open");
+    assert_eq!(seen, vec![vec![int(225)]]);
+    reader.join().unwrap();
+    finish.send(()).unwrap();
+    writer.join().unwrap();
+    assert_eq!(
+        rows(db.query("SELECT SUM(balance) FROM accounts").unwrap()),
+        vec![vec![int(0)]]
+    );
+}
+
+#[test]
+fn the_writer_does_not_wait_for_an_open_snapshot() {
+    let temp = TempDir::new();
+    let db = Arc::new(accounts(&temp));
+    let (holding, wait_holding) = mpsc::channel();
+    let (check, wait_check) = mpsc::channel::<()>();
+    let reader = {
+        let db = Arc::clone(&db);
+        thread::spawn(move || {
+            let snapshot = db.snapshot().unwrap();
+            let before = read(&snapshot, ALL);
+            holding.send(()).unwrap();
+            wait_check.recv().unwrap();
+            assert_eq!(read(&snapshot, ALL), before);
+        })
+    };
+    wait_holding.recv_timeout(PATIENCE).unwrap();
+    let (done, wait_done) = mpsc::channel();
+    let writer = {
+        let db = Arc::clone(&db);
+        thread::spawn(move || {
+            for i in 0..50 {
+                db.execute_sql(&format!("UPDATE accounts SET balance = {i}"))
+                    .unwrap();
+            }
+            done.send(db.committed()).unwrap();
+        })
+    };
+    let committed = wait_done
+        .recv_timeout(PATIENCE)
+        .expect("the writer committed while the snapshot was held");
+    writer.join().unwrap();
+    assert_eq!(db.open_snapshots(), 1);
+    check.send(()).unwrap();
+    reader.join().unwrap();
+    assert_eq!(db.open_snapshots(), 0);
+    assert_eq!(db.saved_versions(), 0);
+    assert!(committed >= 50);
+}
+
+#[test]
+fn concurrent_readers_never_see_half_a_transfer() {
+    let temp = TempDir::new();
+    let db = Arc::new(accounts(&temp));
+    let values: Vec<String> = (10..200).map(|i| format!("({i}, 'u{i}', 100)")).collect();
+    db.execute_sql(&format!(
+        "INSERT INTO accounts VALUES {}",
+        values.join(", ")
+    ))
+    .unwrap();
+    let total = 225 + 190 * 100;
+    let stop = Arc::new(AtomicBool::new(false));
+    let readers: Vec<_> = (0..4)
+        .map(|_| {
+            let db = Arc::clone(&db);
+            let stop = Arc::clone(&stop);
+            thread::spawn(move || {
+                let mut snapshots = 0;
+                while !stop.load(Ordering::Relaxed) || snapshots < 5 {
+                    let snapshot = db.snapshot().unwrap();
+                    let sum = "SELECT SUM(balance), COUNT(*) FROM accounts";
+                    let first = read(&snapshot, sum);
+                    assert_eq!(first, vec![vec![int(total), int(193)]]);
+                    let rows = read(&snapshot, ALL);
+                    thread::yield_now();
+                    assert_eq!(read(&snapshot, ALL), rows, "repeated reads match");
+                    snapshots += 1;
+                }
+                snapshots
+            })
+        })
+        .collect();
+    for i in 0..150i64 {
+        let from = 10 + i % 190;
+        let to = 10 + (i * 7 + 3) % 190;
+        let mut tx = db.begin_write();
+        tx.execute_sql(&format!(
+            "UPDATE accounts SET balance = balance - 5 WHERE id = {from}"
+        ))
+        .unwrap();
+        tx.execute_sql(&format!(
+            "UPDATE accounts SET balance = balance + 5 WHERE id = {to}"
+        ))
+        .unwrap();
+        tx.commit();
+    }
+    stop.store(true, Ordering::Relaxed);
+    for reader in readers {
+        assert!(reader.join().unwrap() >= 5);
+    }
+    assert_eq!(db.saved_versions(), 0);
 }
