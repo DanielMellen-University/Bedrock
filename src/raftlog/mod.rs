@@ -5,6 +5,8 @@
 //! Entries are opaque byte payloads, so the layer knows nothing about the
 //! caller's types.
 
+#[allow(dead_code)]
+mod codec;
 mod error;
 mod types;
 
