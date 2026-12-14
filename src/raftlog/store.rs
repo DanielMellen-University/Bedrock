@@ -35,7 +35,15 @@ pub struct RaftStore<M: Medium = FileMedium> {
     end: u64,
     state: State,
     durability: Durability,
+    /// Journal length that triggers a check for dead space, if any.
+    compaction_threshold: Option<u64>,
+    /// The journal length at which that check runs next.
+    next_check: u64,
 }
+
+/// Journal size at which a store first checks whether it is mostly dead
+/// records. See [`RaftStore::set_compaction_threshold`].
+pub const DEFAULT_COMPACTION_THRESHOLD: u64 = 1 << 20;
 
 fn io_error(action: &'static str) -> impl FnOnce(std::io::Error) -> RaftLogError {
     move |error| RaftLogError::io(action, &error)
@@ -83,6 +91,8 @@ impl<M: Medium> RaftStore<M> {
                 end: HEADER_LEN as u64,
                 state: State::default(),
                 durability,
+                compaction_threshold: Some(DEFAULT_COMPACTION_THRESHOLD),
+                next_check: DEFAULT_COMPACTION_THRESHOLD,
             });
         }
 
@@ -110,6 +120,8 @@ impl<M: Medium> RaftStore<M> {
             end,
             state,
             durability,
+            compaction_threshold: Some(DEFAULT_COMPACTION_THRESHOLD),
+            next_check: DEFAULT_COMPACTION_THRESHOLD,
         })
     }
 
@@ -131,17 +143,60 @@ impl<M: Medium> RaftStore<M> {
     /// one or the other. If the replacement fails the store keeps working on
     /// the old journal.
     pub fn compact(&mut self) -> Result<()> {
+        let bytes = self.live_journal()?;
+        self.install(&bytes)
+    }
+
+    /// The journal bytes that rebuild the current state and nothing else.
+    fn live_journal(&self) -> Result<Vec<u8>> {
         let mut bytes = frame::header().to_vec();
         for record in self.state.records() {
             bytes.extend_from_slice(&frame::encode_frame(&record.encode())?);
         }
+        Ok(bytes)
+    }
+
+    fn install(&mut self, bytes: &[u8]) -> Result<()> {
         let io = self
             .medium
-            .replace_journal(&bytes)
+            .replace_journal(bytes)
             .map_err(io_error("replace the journal"))?;
         self.io = io;
         self.end = bytes.len() as u64;
         Ok(())
+    }
+
+    /// The journal length at which the store starts checking for dead
+    /// space, or `None` when it never rewrites on its own.
+    pub fn compaction_threshold(&self) -> Option<u64> {
+        self.compaction_threshold
+    }
+
+    /// Sets when the store rewrites its own journal. Once the journal passes
+    /// `threshold` bytes the store works out how big a fresh journal would
+    /// be, and rewrites when the live data is under half of the current
+    /// size. The next check waits until the journal has doubled, so the cost
+    /// of checking stays small next to the writes. `None` turns it off;
+    /// snapshots and [`RaftStore::compact`] still rewrite.
+    pub fn set_compaction_threshold(&mut self, threshold: Option<u64>) {
+        self.compaction_threshold = threshold;
+        self.next_check = threshold.unwrap_or(u64::MAX);
+    }
+
+    fn compact_if_mostly_dead(&mut self) {
+        let Some(threshold) = self.compaction_threshold else {
+            return;
+        };
+        if self.end < self.next_check {
+            return;
+        }
+        if let Ok(live) = self.live_journal()
+            && (live.len() as u64) * 2 < self.end
+        {
+            // A failed install leaves the old journal whole, so carry on.
+            let _ = self.install(&live);
+        }
+        self.next_check = threshold.max(self.end.saturating_mul(2));
     }
 
     /// Checks `record`, writes it to the journal and applies it.
@@ -161,6 +216,7 @@ impl<M: Medium> RaftStore<M> {
         }
         self.end += frame.len() as u64;
         self.state.apply(&record);
+        self.compact_if_mostly_dead();
         Ok(())
     }
 
@@ -532,6 +588,52 @@ mod tests {
         assert_eq!(store.first_index(), 4);
         drop(store);
         assert_eq!(open(&medium).first_index(), 4);
+    }
+
+    #[test]
+    fn a_journal_full_of_dead_records_rewrites_itself() {
+        let medium = MemMedium::new();
+        let mut store = open(&medium);
+        store.set_compaction_threshold(Some(2000));
+        for round in 0..400u32 {
+            store.kv_put(b"counter", &round.to_le_bytes()).unwrap();
+        }
+        assert!(store.journal_len() < 4000, "{}", store.journal_len());
+        assert_eq!(
+            store.kv_get(b"counter"),
+            Some(399u32.to_le_bytes().to_vec())
+        );
+        assert_eq!(
+            open(&medium).kv_get(b"counter"),
+            Some(399u32.to_le_bytes().to_vec())
+        );
+    }
+
+    #[test]
+    fn live_data_is_not_rewritten_over_and_over() {
+        let medium = MemMedium::new();
+        let mut store = open(&medium);
+        store.set_compaction_threshold(Some(500));
+        store.append(&run(1, 100, 1)).unwrap();
+        let len = store.journal_len();
+        store.append(&run(101, 101, 1)).unwrap();
+        assert!(store.journal_len() > len);
+        assert_eq!(store.last_index(), 101);
+    }
+
+    #[test]
+    fn turning_the_threshold_off_stops_rewrites() {
+        let medium = MemMedium::new();
+        let mut store = open(&medium);
+        assert_eq!(
+            store.compaction_threshold(),
+            Some(DEFAULT_COMPACTION_THRESHOLD)
+        );
+        store.set_compaction_threshold(None);
+        for round in 0..200u32 {
+            store.kv_put(b"k", &round.to_le_bytes()).unwrap();
+        }
+        assert!(store.journal_len() > 200 * 20);
     }
 
     #[test]
