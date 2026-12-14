@@ -927,3 +927,118 @@ mod edges {
         a_snapshot_matching_the_log_end_empties_the_log,
     ]);
 }
+
+mod restart {
+    use super::*;
+
+    fn everything_survives_a_reopen<S: Storage + Reopen>(mut store: S) {
+        store.save_hard_state(state(4, Some(2))).unwrap();
+        store.append(&run(1, 3, 1)).unwrap();
+        store.append(&run(4, 6, 2)).unwrap();
+        store.truncate_from(idx(6)).unwrap();
+        store.append(&run(6, 7, 4)).unwrap();
+        store.kv_put(b"a", b"1").unwrap();
+        store.kv_put(b"b", b"2").unwrap();
+        store.kv_delete(b"a").unwrap();
+
+        let store = store.reopen().unwrap();
+        assert_eq!(store.hard_state().unwrap(), state(4, Some(2)));
+        let mut want = run(1, 3, 1);
+        want.extend(run(4, 5, 2));
+        want.extend(run(6, 7, 4));
+        assert_eq!(log_of(&store), want);
+        assert_eq!(store.kv_pairs().unwrap(), [(b"b".to_vec(), b"2".to_vec())]);
+    }
+
+    fn a_snapshot_and_the_log_after_it_survive_a_reopen<S: Storage + Reopen>(mut store: S) {
+        let snapshot = Snapshot {
+            meta: SnapshotMeta {
+                last_index: idx(3),
+                last_term: Term::new(1),
+            },
+            data: b"state".to_vec(),
+            members: vec![NodeId::new(1), NodeId::new(2), NodeId::new(4)],
+        };
+        store.append(&run(1, 5, 1)).unwrap();
+        store.save_snapshot(snapshot.clone()).unwrap();
+        store.append(&run(6, 6, 2)).unwrap();
+        store
+            .kv_replace(vec![(b"x".to_vec(), b"1".to_vec())])
+            .unwrap();
+        store.kv_put(b"y", b"2").unwrap();
+
+        let mut store = store.reopen().unwrap();
+        assert_eq!(store.snapshot().unwrap(), Some(snapshot));
+        assert_eq!(store.first_index().unwrap(), idx(4));
+        assert_eq!(store.term_at(idx(3)).unwrap(), Term::new(1));
+        let mut want = run(4, 5, 1);
+        want.extend(run(6, 6, 2));
+        assert_eq!(log_of(&store), want);
+        assert_eq!(
+            store.kv_pairs().unwrap(),
+            [
+                (b"x".to_vec(), b"1".to_vec()),
+                (b"y".to_vec(), b"2".to_vec())
+            ]
+        );
+        // Truncating down to the snapshot boundary still works after a reopen.
+        store.truncate_from(idx(4)).unwrap();
+        let store = store.reopen().unwrap();
+        assert_eq!(store.last_index().unwrap(), idx(3));
+        assert!(log_of(&store).is_empty());
+    }
+
+    fn a_vote_is_durable_and_a_later_term_replaces_it<S: Storage + Reopen>(mut store: S) {
+        store.save_hard_state(state(8, Some(2))).unwrap();
+        let mut store = store.reopen().unwrap();
+        assert_eq!(store.hard_state().unwrap(), state(8, Some(2)));
+        store.save_hard_state(state(9, None)).unwrap();
+        let store = store.reopen().unwrap();
+        assert_eq!(store.hard_state().unwrap(), state(9, None));
+    }
+
+    fn reopening_over_and_over_changes_nothing<S: Storage + Reopen>(mut store: S) {
+        store.save_hard_state(state(2, Some(1))).unwrap();
+        store.append(&run(1, 4, 2)).unwrap();
+        store.save_snapshot(snap(2, 2, b"s")).unwrap();
+        store.kv_put(b"k", b"v").unwrap();
+        for _ in 0..3 {
+            store = store.reopen().unwrap();
+            assert_eq!(store.hard_state().unwrap(), state(2, Some(1)));
+            assert_eq!(log_of(&store), run(3, 4, 2));
+            assert_eq!(store.snapshot().unwrap(), Some(snap(2, 2, b"s")));
+            assert_eq!(store.kv_get(b"k").unwrap(), Some(b"v".to_vec()));
+        }
+    }
+
+    fn rejected_writes_do_not_reach_the_next_run<S: Storage + Reopen>(mut store: S) {
+        store.append(&run(1, 2, 2)).unwrap();
+        assert!(store.append(&run(4, 4, 2)).is_err());
+        assert!(store.append(&run(3, 3, 1)).is_err());
+        assert!(store.truncate_from(idx(9)).is_err());
+        assert!(store.save_snapshot(snap(0, 0, b"")).is_err());
+        let store = store.reopen().unwrap();
+        assert_eq!(log_of(&store), run(1, 2, 2));
+        assert_eq!(store.snapshot().unwrap(), None);
+    }
+
+    fn a_snapshot_past_the_log_survives_a_reopen<S: Storage + Reopen>(mut store: S) {
+        store.append(&run(1, 3, 1)).unwrap();
+        store.save_snapshot(snap(10, 4, b"from leader")).unwrap();
+        let mut store = store.reopen().unwrap();
+        assert_eq!(store.first_index().unwrap(), idx(11));
+        assert_eq!(store.term_at(idx(10)).unwrap(), Term::new(4));
+        store.append(&run(11, 12, 4)).unwrap();
+        let store = store.reopen().unwrap();
+        assert_eq!(log_of(&store), run(11, 12, 4));
+    }
+
+    both_backends!([
+        everything_survives_a_reopen,
+        a_snapshot_and_the_log_after_it_survive_a_reopen,
+        a_vote_is_durable_and_a_later_term_replaces_it,
+        reopening_over_and_over_changes_nothing,
+        rejected_writes_do_not_reach_the_next_run,
+        a_snapshot_past_the_log_survives_a_reopen,
+    ]);
+}
