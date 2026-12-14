@@ -11,6 +11,16 @@ pub const PAGE_SIZE: usize = 4096;
 const MAGIC: &[u8; 8] = b"BEDROCK\0";
 const VERSION: u32 = 1;
 
+/// Anything pages can be read from through a shared reference: the pager
+/// itself, or a snapshot that sees the pages as they were at some commit.
+pub trait PageSource {
+    /// Number of data pages this source can read.
+    fn page_count(&self) -> u64;
+
+    /// Read an existing page by its zero-based number.
+    fn read_page(&self, number: u64, page: &mut [u8; PAGE_SIZE]) -> io::Result<()>;
+}
+
 pub struct Pager {
     // Behind a mutex so pages can be read through a shared reference:
     // many readers may hold the pager at once, writes still need `&mut`.
@@ -131,6 +141,16 @@ impl Pager {
             .lock()
             .unwrap_or_else(|poison| poison.into_inner())
             .sync_all()
+    }
+}
+
+impl PageSource for Pager {
+    fn page_count(&self) -> u64 {
+        Pager::page_count(self)
+    }
+
+    fn read_page(&self, number: u64, page: &mut [u8; PAGE_SIZE]) -> io::Result<()> {
+        Pager::read_page(self, number, page)
     }
 }
 
