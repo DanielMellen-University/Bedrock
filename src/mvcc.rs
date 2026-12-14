@@ -304,13 +304,17 @@ impl MvccDatabase {
             .writer
             .lock()
             .unwrap_or_else(|poison| poison.into_inner());
+        let start_pages = db.pager().page_count();
         WriteTransaction {
             db,
             store: &self.store,
+            start_pages,
+            finished: false,
         }
     }
 
-    /// Run SQL text in one write transaction and commit it.
+    /// Run SQL text in one write transaction and commit it. If a statement
+    /// fails, the whole transaction is rolled back.
     pub fn execute_sql(&self, sql: &str) -> Result<Vec<ExecResult>, EngineError> {
         let mut tx = self.begin_write();
         let results = tx.execute_sql(sql)?;
@@ -356,11 +360,14 @@ impl MvccDatabase {
 
 /// The one open write. Its statements change the file as they run, and
 /// snapshots keep reading the saved images of every page it touched until
-/// [`WriteTransaction::commit`] publishes them all at once. Dropping it
-/// commits too.
+/// [`WriteTransaction::commit`] publishes them all at once.
+/// [`WriteTransaction::rollback`] puts every page back instead, and dropping
+/// an unfinished transaction rolls it back.
 pub struct WriteTransaction<'a> {
     db: MutexGuard<'a, Database>,
     store: &'a VersionStore,
+    start_pages: u64,
+    finished: bool,
 }
 
 impl WriteTransaction<'_> {
@@ -382,11 +389,32 @@ impl WriteTransaction<'_> {
 
     /// Publish every change: snapshots taken from now on see them. Returns
     /// the commit's timestamp.
-    pub fn commit(self) -> Timestamp {
+    pub fn commit(mut self) -> Timestamp {
+        self.finished = true;
         self.store.commit(Head {
             catalog: self.db.catalog().clone(),
             page_count: self.db.pager().page_count(),
         })
+    }
+
+    /// Throw every change away: changed pages get their committed images
+    /// back, appended pages are cut off and the catalog is read again.
+    pub fn rollback(mut self) -> Result<(), EngineError> {
+        self.finished = true;
+        self.undo()
+    }
+
+    fn undo(&mut self) -> Result<(), EngineError> {
+        self.db.pager_mut().rollback(self.start_pages)?;
+        self.db.reload_catalog()
+    }
+}
+
+impl Drop for WriteTransaction<'_> {
+    fn drop(&mut self) {
+        if !self.finished {
+            let _ = self.undo();
+        }
     }
 }
 
@@ -579,6 +607,53 @@ mod tests {
         assert!(db.saved_versions() > 0);
         drop(old);
         assert_eq!(db.saved_versions(), 0);
+    }
+
+    #[test]
+    fn rollback_puts_rows_tables_and_pages_back() {
+        let temp = TempDir::new();
+        let db = MvccDatabase::create(temp.db()).unwrap();
+        db.execute_sql("CREATE TABLE t (id INTEGER PRIMARY KEY, name TEXT)")
+            .unwrap();
+        db.execute_sql("INSERT INTO t VALUES (1, 'a'), (2, 'b')")
+            .unwrap();
+        let file_len = std::fs::metadata(temp.db()).unwrap().len();
+        let sql = "SELECT name FROM t ORDER BY id";
+        let snapshot = db.snapshot().unwrap();
+
+        let mut tx = db.begin_write();
+        tx.execute_sql(
+            "UPDATE t SET name = 'z'; CREATE TABLE u (x INTEGER);              INSERT INTO u VALUES (1); CREATE INDEX t_name ON t (name)",
+        )
+        .unwrap();
+        let values: Vec<String> = (10..400).map(|i| format!("({i}, 'row {i}')")).collect();
+        tx.execute_sql(&format!("INSERT INTO t VALUES {}", values.join(", ")))
+            .unwrap();
+        tx.rollback().unwrap();
+        assert_eq!(std::fs::metadata(temp.db()).unwrap().len(), file_len);
+        assert_eq!(names(&db.query(sql).unwrap()), ["a", "b"]);
+        assert!(db.snapshot().unwrap().catalog().table("u").is_none());
+
+        // A failed statement rolls back the whole batch, and so does a drop.
+        assert!(
+            db.execute_sql("DELETE FROM t WHERE id = 1; INSERT INTO t VALUES (2, 'dup')")
+                .is_err()
+        );
+        let mut tx = db.begin_write();
+        tx.execute_sql("DELETE FROM t").unwrap();
+        drop(tx);
+        assert_eq!(names(&db.query(sql).unwrap()), ["a", "b"]);
+        assert_eq!(names(&snapshot.query(sql).unwrap()), ["a", "b"]);
+        assert_eq!(db.committed(), 2);
+
+        db.execute_sql("INSERT INTO t VALUES (3, 'c')").unwrap();
+        assert_eq!(names(&db.query(sql).unwrap()), ["a", "b", "c"]);
+        drop(snapshot);
+        let plain = db.into_inner().ok().unwrap();
+        drop(plain);
+        let reopened = Database::open(temp.db()).unwrap();
+        assert_eq!(reopened.query(sql).unwrap().rows.len(), 3);
+        assert!(reopened.catalog().index("t_name").is_none());
     }
 
     #[test]

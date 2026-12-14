@@ -205,6 +205,12 @@ impl Database {
         &mut self.pager
     }
 
+    /// Read the catalog again from its pages, after they were put back.
+    pub(crate) fn reload_catalog(&mut self) -> Result<(), EngineError> {
+        self.catalog = Catalog::open(&self.pager)?;
+        Ok(())
+    }
+
     /// Run SQL text holding one or more statements separated by `;`.
     ///
     /// Statements run in order and each one is saved before the next starts.
