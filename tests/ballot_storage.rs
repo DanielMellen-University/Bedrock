@@ -1262,3 +1262,206 @@ mod files {
         assert!(journal(&dir).exists());
     }
 }
+
+/// Crash recovery on the in-memory medium, which keeps what was synced and
+/// loses the rest.
+mod crash {
+    use super::*;
+
+    type Mem = BedrockStorage<MemMedium>;
+
+    #[derive(Debug, PartialEq, Eq)]
+    struct Observed {
+        hard_state: HardState,
+        first: LogIndex,
+        last: LogIndex,
+        log: Vec<Entry>,
+        snapshot: Option<Snapshot>,
+        kv: Vec<(Vec<u8>, Vec<u8>)>,
+    }
+
+    fn observe<S: Storage>(store: &S) -> Observed {
+        Observed {
+            hard_state: store.hard_state().unwrap(),
+            first: store.first_index().unwrap(),
+            last: store.last_index().unwrap(),
+            log: log_of(store),
+            snapshot: store.snapshot().unwrap(),
+            kv: store.kv_pairs().unwrap(),
+        }
+    }
+
+    #[derive(Debug, Clone)]
+    enum Op {
+        Hard(u64, Option<u64>),
+        Append(u64, u64, u64),
+        Truncate(u64),
+        Snapshot(u64, u64, Vec<u64>),
+        Put(&'static [u8], &'static [u8]),
+        Delete(&'static [u8]),
+        Replace(Vec<(&'static [u8], &'static [u8])>),
+    }
+
+    fn apply<S: Storage>(store: &mut S, op: &Op) -> Result<()> {
+        match op {
+            Op::Hard(term, vote) => store.save_hard_state(state(*term, *vote)),
+            Op::Append(from, to, term) => store.append(&run(*from, *to, *term)),
+            Op::Truncate(index) => store.truncate_from(idx(*index)),
+            Op::Snapshot(index, term, members) => {
+                let mut snapshot = snap(*index, *term, b"state");
+                snapshot.members = members.iter().map(|id| NodeId::new(*id)).collect();
+                store.save_snapshot(snapshot)
+            }
+            Op::Put(key, value) => store.kv_put(key, value),
+            Op::Delete(key) => store.kv_delete(key),
+            Op::Replace(pairs) => store.kv_replace(
+                pairs
+                    .iter()
+                    .map(|(k, v)| (k.to_vec(), v.to_vec()))
+                    .collect(),
+            ),
+        }
+    }
+
+    fn workload() -> Vec<Op> {
+        vec![
+            Op::Hard(1, None),
+            Op::Append(1, 3, 1),
+            Op::Hard(2, Some(1)),
+            Op::Append(4, 6, 2),
+            Op::Truncate(5),
+            Op::Append(5, 7, 3),
+            Op::Put(b"a", b"1"),
+            Op::Put(b"b", b"2"),
+            Op::Snapshot(4, 2, vec![1, 2, 3]),
+            Op::Delete(b"a"),
+            Op::Append(8, 9, 3),
+            Op::Replace(vec![(b"x", b"9"), (b"y", b"8")]),
+            Op::Hard(3, None),
+            Op::Truncate(8),
+        ]
+    }
+
+    fn open(medium: &MemMedium, durability: Durability) -> Mem {
+        BedrockStorage::open_on(medium.clone(), durability).unwrap()
+    }
+
+    fn medium_with(bytes: &[u8]) -> MemMedium {
+        let medium = MemMedium::new();
+        medium.set_bytes(bytes.to_vec());
+        medium
+    }
+
+    #[test]
+    fn every_returned_call_survives_a_crash() {
+        let medium = MemMedium::new();
+        let mut store = open(&medium, Durability::Fsync);
+        let mut twin = BedrockStorage::in_memory();
+        for op in workload() {
+            apply(&mut store, &op).unwrap();
+            apply(&mut twin, &op).unwrap();
+            drop(store);
+            medium.crash();
+            store = open(&medium, Durability::Fsync);
+            assert_eq!(observe(&store), observe(&twin), "after {op:?}");
+        }
+    }
+
+    #[test]
+    fn a_crash_at_any_byte_leaves_each_call_applied_or_not() {
+        let medium = MemMedium::new();
+        let mut store = open(&medium, Durability::Fsync);
+        for op in workload() {
+            let before = medium.bytes();
+            let observed_before = observe(&store);
+            // What the journal holds if the crash hits right after the
+            // record is written, before any rewrite.
+            let probe_medium = medium_with(&before);
+            let mut probe = open(&probe_medium, Durability::Fsync);
+            probe_medium.set_fail_replace(true);
+            apply(&mut probe, &op).unwrap();
+            let written = probe_medium.bytes();
+            drop(probe);
+
+            apply(&mut store, &op).unwrap();
+            let observed_after = observe(&store);
+            assert!(written.starts_with(&before), "{op:?}");
+            for cut in before.len()..written.len() {
+                let recovered = open(&medium_with(&written[..cut]), Durability::Fsync);
+                assert_eq!(observe(&recovered), observed_before, "{op:?} cut at {cut}");
+            }
+            let recovered = open(&medium_with(&written), Durability::Fsync);
+            assert_eq!(observe(&recovered), observed_after, "{op:?} whole record");
+            let recovered = open(&medium_with(&medium.bytes()), Durability::Fsync);
+            assert_eq!(observe(&recovered), observed_after, "{op:?} after rewrite");
+        }
+    }
+
+    #[test]
+    fn a_failed_write_leaves_the_call_unapplied_and_the_store_usable() {
+        let medium = MemMedium::new();
+        let mut store = open(&medium, Durability::Fsync);
+        for op in workload() {
+            let bytes = medium.bytes();
+            let observed = observe(&store);
+            medium.set_fail_writes(true);
+            assert!(
+                matches!(apply(&mut store, &op), Err(StorageError::Io { .. })),
+                "{op:?}"
+            );
+            medium.set_fail_writes(false);
+            assert_eq!(medium.bytes(), bytes, "{op:?}");
+            assert_eq!(observe(&store), observed, "{op:?}");
+            apply(&mut store, &op).unwrap();
+        }
+    }
+
+    #[test]
+    fn a_failed_sync_leaves_the_call_unapplied_after_a_crash() {
+        let medium = MemMedium::new();
+        let mut store = open(&medium, Durability::Fsync);
+        for op in workload() {
+            let observed = observe(&store);
+            medium.set_fail_syncs(true);
+            assert!(
+                matches!(apply(&mut store, &op), Err(StorageError::Io { .. })),
+                "{op:?}"
+            );
+            medium.set_fail_syncs(false);
+            assert_eq!(observe(&store), observed, "{op:?}");
+            medium.crash();
+            assert_eq!(
+                observe(&open(&medium, Durability::Fsync)),
+                observed,
+                "{op:?}"
+            );
+            apply(&mut store, &op).unwrap();
+        }
+    }
+
+    #[test]
+    fn a_crash_between_a_snapshot_and_the_rewrite_is_finished_on_open() {
+        let medium = MemMedium::new();
+        let mut store = open(&medium, Durability::Fsync);
+        store.append(&run(1, 5, 1)).unwrap();
+        let grown = medium.bytes().len();
+        medium.set_fail_replace(true);
+        store.save_snapshot(snap(3, 1, b"s")).unwrap();
+        assert!(
+            medium.bytes().len() > grown,
+            "the old journal is still there"
+        );
+        drop(store);
+        medium.crash();
+        medium.set_fail_replace(false);
+
+        let mut store = open(&medium, Durability::Fsync);
+        assert_eq!(store.snapshot().unwrap(), Some(snap(3, 1, b"s")));
+        assert_eq!(store.first_index().unwrap(), idx(4));
+        assert_eq!(log_of(&store), run(4, 5, 1));
+        store.store.compact().unwrap();
+        assert!(medium.bytes().len() < grown);
+        let store = open(&medium, Durability::Fsync);
+        assert_eq!(log_of(&store), run(4, 5, 1));
+    }
+}
