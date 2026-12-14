@@ -64,6 +64,26 @@ impl Inner {
         }
         self.pending.get(&number).map(|image| &**image)
     }
+
+    /// Drop every saved image no open snapshot reads. A snapshot at `ts`
+    /// reads only the oldest image of a page replaced after `ts`, so that is
+    /// the one image per page and snapshot that is kept. Images the open
+    /// write saved are kept too, for rollback.
+    fn collect(&mut self) {
+        let active: Vec<Timestamp> = self.active.keys().copied().collect();
+        self.images.retain(|_, versions| {
+            let mut keep = vec![false; versions.len()];
+            for &ts in &active {
+                let first_newer = versions.partition_point(|(replaced, _)| *replaced <= ts);
+                if let Some(slot) = keep.get_mut(first_newer) {
+                    *slot = true;
+                }
+            }
+            let mut kept = keep.into_iter();
+            versions.retain(|_| kept.next().unwrap_or(false));
+            !versions.is_empty()
+        });
+    }
 }
 
 /// The shared state of one database's versions: the last commit, the open
@@ -120,6 +140,7 @@ impl VersionStore {
             *count -= 1;
             if *count == 0 {
                 inner.active.remove(&ts);
+                inner.collect();
             }
         }
     }
@@ -144,6 +165,7 @@ impl VersionStore {
         for (number, image) in std::mem::take(&mut inner.pending) {
             inner.images.entry(number).or_default().push((ts, image));
         }
+        inner.collect();
         ts
     }
 
@@ -268,16 +290,58 @@ mod tests {
         fake.write(1, 10);
         fake.write(1, 11);
         assert_eq!(fake.read(1, t0), 1, "an open write is not visible");
-        let t1 = fake.store.commit(head(3));
+        fake.store.commit(head(3));
+        let (t1, _) = fake.store.begin();
         fake.write(1, 20);
         fake.write(2, 21);
-        let t2 = fake.store.commit(head(3));
+        fake.store.commit(head(3));
+        let (t2, _) = fake.store.begin();
         for (ts, page1, page2) in [(t0, 1, 2), (t1, 11, 2), (t2, 20, 21)] {
             assert_eq!(fake.read(0, ts), 0);
             assert_eq!(fake.read(1, ts), page1, "page 1 at {ts}");
             assert_eq!(fake.read(2, ts), page2, "page 2 at {ts}");
         }
         assert_eq!(fake.store.saved_images(), 3);
+        fake.store.end(t0);
+        assert_eq!(fake.store.saved_images(), 2, "t1 still reads two pages");
+        fake.store.end(t1);
+        fake.store.end(t2);
+        assert_eq!(fake.store.saved_images(), 0);
+    }
+
+    #[test]
+    fn collection_keeps_exactly_the_images_open_snapshots_read() {
+        let fake = Fake::new(2);
+        let mut seen = Vec::new();
+        for round in 1..=6u8 {
+            let snapshot = fake.store.begin().0;
+            seen.push((snapshot, fake.read(1, snapshot)));
+            fake.write(1, round * 10);
+            fake.store.commit(head(2));
+        }
+        assert_eq!(fake.store.saved_images(), 6);
+        // Close every other snapshot; each one left open still reads its page.
+        for &(ts, _) in seen.iter().step_by(2) {
+            fake.store.end(ts);
+        }
+        assert_eq!(fake.store.saved_images(), 3);
+        for &(ts, byte) in seen.iter().skip(1).step_by(2) {
+            assert_eq!(fake.read(1, ts), byte, "snapshot {ts}");
+        }
+        for &(ts, _) in seen.iter().skip(1).step_by(2) {
+            fake.store.end(ts);
+        }
+        assert_eq!(fake.store.saved_images(), 0);
+        assert_eq!(fake.read(1, fake.store.committed()), 60);
+    }
+
+    #[test]
+    fn commits_with_no_open_snapshot_keep_nothing() {
+        let fake = Fake::new(2);
+        fake.write(0, 5);
+        assert_eq!(fake.store.saved_images(), 1, "kept until the write ends");
+        fake.store.commit(head(2));
+        assert_eq!(fake.store.saved_images(), 0);
     }
 
     #[test]
