@@ -601,6 +601,90 @@ fn truncate_at_the_end_changes_nothing<S: Storage>(mut store: S) {
     );
 }
 
+fn fresh_store_has_no_snapshot<S: Storage>(store: S) {
+    assert_eq!(store.snapshot().unwrap(), None);
+}
+
+fn snapshot_keeps_the_entries_after_it<S: Storage>(mut store: S) {
+    store.append(&run(1, 3, 1)).unwrap();
+    store.append(&run(4, 6, 2)).unwrap();
+    store.save_snapshot(snap(4, 2, b"state at 4")).unwrap();
+
+    assert_eq!(store.snapshot().unwrap(), Some(snap(4, 2, b"state at 4")));
+    assert_eq!(store.first_index().unwrap(), idx(5));
+    assert_eq!(store.last_index().unwrap(), idx(6));
+    assert_eq!(store.term_at(idx(4)).unwrap(), Term::new(2));
+    assert_eq!(store.entries(idx(5), idx(7)).unwrap(), run(5, 6, 2));
+}
+
+fn entries_inside_a_snapshot_are_compacted<S: Storage>(mut store: S) {
+    store.append(&run(1, 5, 1)).unwrap();
+    store.save_snapshot(snap(3, 1, b"")).unwrap();
+    assert_eq!(
+        store.entries(idx(3), idx(5)),
+        Err(StorageError::Compacted { index: idx(3) })
+    );
+    assert_eq!(
+        store.term_at(idx(2)),
+        Err(StorageError::Compacted { index: idx(2) })
+    );
+    assert_eq!(
+        store.truncate_from(idx(3)),
+        Err(StorageError::Compacted { index: idx(3) })
+    );
+}
+
+fn snapshot_past_the_log_clears_it<S: Storage>(mut store: S) {
+    store.append(&run(1, 3, 1)).unwrap();
+    store.save_snapshot(snap(10, 4, b"from leader")).unwrap();
+    assert_eq!(store.first_index().unwrap(), idx(11));
+    assert_eq!(store.last_index().unwrap(), idx(10));
+    assert_eq!(store.term_at(idx(10)).unwrap(), Term::new(4));
+
+    store.append(&run(11, 11, 4)).unwrap();
+    assert_eq!(store.last_index().unwrap(), idx(11));
+}
+
+fn snapshot_with_a_different_term_clears_the_log<S: Storage>(mut store: S) {
+    store.append(&run(1, 5, 1)).unwrap();
+    store.save_snapshot(snap(3, 2, b"")).unwrap();
+    assert_eq!(store.last_index().unwrap(), idx(3));
+    assert_eq!(store.term_at(idx(3)).unwrap(), Term::new(2));
+    assert_eq!(
+        store.entries(idx(4), idx(5)),
+        Err(StorageError::Unavailable { index: idx(4) })
+    );
+}
+
+fn snapshot_keeps_its_member_list<S: Storage>(mut store: S) {
+    store.append(&run(1, 3, 1)).unwrap();
+    let mut snapshot = snap(2, 1, b"state");
+    snapshot.members = vec![NodeId::new(1), NodeId::new(3)];
+    store.save_snapshot(snapshot.clone()).unwrap();
+    assert_eq!(store.snapshot().unwrap(), Some(snapshot));
+}
+
+fn older_snapshot_is_rejected<S: Storage>(mut store: S) {
+    store.append(&run(1, 5, 1)).unwrap();
+    store.save_snapshot(snap(4, 1, b"new")).unwrap();
+    assert_eq!(
+        store.save_snapshot(snap(4, 1, b"again")),
+        Err(StorageError::StaleSnapshot {
+            have: idx(4),
+            got: idx(4),
+        })
+    );
+    assert_eq!(
+        store.save_snapshot(snap(2, 1, b"old")),
+        Err(StorageError::StaleSnapshot {
+            have: idx(4),
+            got: idx(2),
+        })
+    );
+    assert_eq!(store.snapshot().unwrap(), Some(snap(4, 1, b"new")));
+    assert_eq!(store.last_index().unwrap(), idx(5));
+}
+
 macro_rules! storage_suite {
     ($backend:ident, |$dir:ident| $make:expr, [$($check:ident),* $(,)?]) => {
         mod $backend {
@@ -635,6 +719,13 @@ both_backends!([
     append_with_a_lower_term_is_rejected,
     truncate_drops_the_tail_and_allows_new_entries,
     truncate_at_the_end_changes_nothing,
+    fresh_store_has_no_snapshot,
+    snapshot_keeps_the_entries_after_it,
+    entries_inside_a_snapshot_are_compacted,
+    snapshot_past_the_log_clears_it,
+    snapshot_with_a_different_term_clears_the_log,
+    snapshot_keeps_its_member_list,
+    older_snapshot_is_rejected,
 ]);
 
 #[test]
