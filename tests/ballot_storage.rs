@@ -1464,4 +1464,111 @@ mod crash {
         let store = open(&medium, Durability::Fsync);
         assert_eq!(log_of(&store), run(4, 5, 1));
     }
+
+    #[test]
+    fn buffered_writes_recover_to_a_whole_call_at_every_torn_length() {
+        let ops = workload();
+        let synced_after = 5;
+        let medium = MemMedium::new();
+        let mut store = open(&medium, Durability::Buffered);
+        let mut states = vec![observe(&store)];
+        for (i, op) in ops.iter().enumerate() {
+            apply(&mut store, op).unwrap();
+            states.push(observe(&store));
+            if i + 1 == synced_after {
+                store.store.sync().unwrap();
+            }
+        }
+        // The snapshot is the ninth call. Its journal rewrite syncs, so
+        // everything up to it is durable, and the torn tail starts after it.
+        let durable_calls = 9;
+        let durable = medium.durable_bytes();
+        let current = medium.bytes();
+        assert!(current.starts_with(&durable));
+        drop(store);
+
+        let mut previous = durable_calls;
+        for kept in 0..=(current.len() - durable.len()) {
+            let torn = [&durable[..], &current[durable.len()..durable.len() + kept]].concat();
+            let recovered = observe(&open(&medium_with(&torn), Durability::Buffered));
+            let matched = states
+                .iter()
+                .position(|s| *s == recovered)
+                .unwrap_or_else(|| panic!("kept {kept} bytes: not any whole-call state"));
+            assert!(matched >= durable_calls, "kept {kept}: lost a synced call");
+            assert!(matched >= previous, "kept {kept}: went back in time");
+            previous = matched;
+        }
+        assert_eq!(previous, ops.len(), "the whole tail recovers");
+    }
+
+    #[test]
+    fn a_torn_crash_on_the_medium_matches_the_byte_arithmetic() {
+        let medium = MemMedium::new();
+        let mut store = open(&medium, Durability::Buffered);
+        store.append(&run(1, 2, 1)).unwrap();
+        store.store.sync().unwrap();
+        let synced = medium.bytes().len();
+        store.append(&run(3, 3, 1)).unwrap();
+        drop(store);
+        medium.crash_torn(5);
+        assert_eq!(medium.bytes().len(), synced + 5);
+        let store = open(&medium, Durability::Buffered);
+        assert_eq!(store.last_index().unwrap(), idx(2));
+        assert_eq!(medium.bytes().len(), synced);
+    }
+
+    #[test]
+    fn a_log_longer_than_one_record_chunk_survives_compaction() {
+        let medium = MemMedium::new();
+        let mut store = open(&medium, Durability::Buffered);
+        for from in (1..=3000).step_by(500) {
+            store.append(&run(from, from + 499, 1)).unwrap();
+        }
+        let big = Entry::new(
+            idx(3001),
+            Term::new(2),
+            Command::Put {
+                key: b"big".to_vec(),
+                value: vec![7; 200_000],
+            },
+        );
+        store.append(std::slice::from_ref(&big)).unwrap();
+        store.store.compact().unwrap();
+        drop(store);
+        let store = open(&medium, Durability::Fsync);
+        assert_eq!(store.last_index().unwrap(), idx(3001));
+        assert_eq!(store.entries(idx(3001), idx(3002)).unwrap(), vec![big]);
+        assert_eq!(store.entries(idx(1), idx(3001)).unwrap(), run(1, 3000, 1));
+    }
+
+    #[test]
+    fn a_busy_journal_rewrites_itself_and_still_recovers() {
+        let medium = MemMedium::new();
+        let mut store = open(&medium, Durability::Fsync);
+        store.store.set_compaction_threshold(Some(4096));
+        let mut twin = BedrockStorage::in_memory();
+        let mut longest = 0;
+        for round in 0..600u32 {
+            let key = format!("key{}", round % 7);
+            store.kv_put(key.as_bytes(), &round.to_le_bytes()).unwrap();
+            twin.kv_put(key.as_bytes(), &round.to_le_bytes()).unwrap();
+            if round % 50 == 0 {
+                let term = u64::from(round / 100) + 1;
+                let next = store.last_index().unwrap().get() + 1;
+                store.append(&run(next, next, term)).unwrap();
+                twin.append(&run(next, next, term)).unwrap();
+            }
+            longest = longest.max(medium.bytes().len());
+            if round % 97 == 0 {
+                drop(store);
+                medium.crash();
+                store = open(&medium, Durability::Fsync);
+                store.store.set_compaction_threshold(Some(4096));
+                assert_eq!(observe(&store), observe(&twin), "round {round}");
+            }
+        }
+        assert!(longest < 16_000, "the journal grew to {longest} bytes");
+        assert_eq!(observe(&store), observe(&twin));
+    }
 }
