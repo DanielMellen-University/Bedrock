@@ -15,7 +15,7 @@ Data is stored on disk in fixed-size pages arranged as a B-tree. Every change go
 | Language | Rust |
 | Shape | Embedded library plus a CLI shell |
 | Storage | B-tree pages on disk, write-ahead log, crash recovery |
-| Concurrency | One writer, many readers. MVCC is a later backlog item. |
+| Concurrency | One writer, many readers, plus snapshot reads that never wait for the writer (MVCC). |
 | SQL | CREATE TABLE, INSERT, SELECT with WHERE, UPDATE, DELETE, indexes, joins, and aggregates (COUNT, SUM, AVG, MIN, MAX, GROUP BY) |
 
 These decisions only change if Daniel changes them. The order of backlog items can change.
@@ -32,7 +32,8 @@ From the bottom up:
 6. **Catalog.** Table and index definitions are stored inside the database itself, so they survive a reopen. Column types are INTEGER, REAL, TEXT and BLOB.
 7. **Executor.** Runs the statements: INSERT, SELECT with WHERE, aggregates with GROUP BY and HAVING, ORDER BY and LIMIT, UPDATE, DELETE and joins.
 8. **Concurrency.** A reader-writer lock lets many readers run together while writers go one at a time.
-9. **CLI shell.** An interactive prompt for typing SQL, with extras like `.tables`, `.schema`, timing and CSV import later.
+9. **Snapshots (MVCC).** Readers can take a snapshot of the last commit and keep reading it while the writer commits newer rows. Every commit gets a timestamp. Before the writer overwrites a page the last commit could see, the old image is saved in memory with that timestamp. A snapshot reads each page as of its own timestamp, so table pages, index pages and the catalog are all consistent, and images no open snapshot can read are dropped. Versions are per page rather than per row, which keeps indexes correct without extra bookkeeping.
+10. **CLI shell.** An interactive prompt for typing SQL, with extras like `.tables`, `.schema`, timing and CSV import later.
 
 ## How a query runs
 
@@ -48,7 +49,7 @@ SQL text, to tokens (lexer), to a syntax tree (parser), to a plan that uses the 
 - Why databases store data in fixed-size pages, and what the buffer pool does.
 - How a B-tree finds a key in a few page reads, and what happens when a node splits.
 - Why the write-ahead log is written before the data page, and how redo and undo recover after a crash.
-- What one writer and many readers allows, and what MVCC would add.
+- What one writer and many readers allows, and what MVCC adds: readers that never wait and keep their snapshot.
 - How a SQL string goes from text to a syntax tree to reading B-tree pages.
 
 ## Main risks

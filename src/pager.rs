@@ -4,18 +4,33 @@ use std::{
     fs::{File, OpenOptions},
     io::{self, Read, Seek, SeekFrom, Write},
     path::Path,
-    sync::Mutex,
+    sync::{Arc, Mutex},
 };
+
+use crate::mvcc::VersionStore;
 
 pub const PAGE_SIZE: usize = 4096;
 const MAGIC: &[u8; 8] = b"BEDROCK\0";
 const VERSION: u32 = 1;
+
+/// Anything pages can be read from through a shared reference: the pager
+/// itself, or a snapshot that sees the pages as they were at some commit.
+pub trait PageSource {
+    /// Number of data pages this source can read.
+    fn page_count(&self) -> u64;
+
+    /// Read an existing page by its zero-based number.
+    fn read_page(&self, number: u64, page: &mut [u8; PAGE_SIZE]) -> io::Result<()>;
+}
 
 pub struct Pager {
     // Behind a mutex so pages can be read through a shared reference:
     // many readers may hold the pager at once, writes still need `&mut`.
     file: Mutex<File>,
     page_count: u64,
+    // When set, every overwrite first saves the page's committed image here
+    // so open snapshots keep reading it.
+    versions: Option<Arc<VersionStore>>,
 }
 
 impl Pager {
@@ -34,6 +49,7 @@ impl Pager {
         Ok(Self {
             file: Mutex::new(file),
             page_count: 0,
+            versions: None,
         })
     }
 
@@ -70,6 +86,7 @@ impl Pager {
         Ok(Self {
             file: Mutex::new(file),
             page_count: len / PAGE_SIZE as u64 - 1,
+            versions: None,
         })
     }
 
@@ -90,15 +107,59 @@ impl Pager {
         file.read_exact(page)
     }
 
-    /// Overwrite an existing page without extending the file.
+    /// Overwrite an existing page without extending the file. With a
+    /// version store attached, the page's committed image is saved first.
     pub fn write_page(&mut self, number: u64, page: &[u8; PAGE_SIZE]) -> io::Result<()> {
         let offset = self.existing_offset(number)?;
         let file = self
             .file
             .get_mut()
             .unwrap_or_else(|poison| poison.into_inner());
-        file.seek(SeekFrom::Start(offset))?;
-        file.write_all(page)
+        let Some(versions) = &self.versions else {
+            return write_at(file, offset, page);
+        };
+        versions.replace_page(number, |save| {
+            let mut old = None;
+            if save {
+                let mut image = Box::new([0; PAGE_SIZE]);
+                if let Err(error) = file
+                    .seek(SeekFrom::Start(offset))
+                    .and_then(|_| file.read_exact(&mut image[..]))
+                {
+                    return (None, Err(error));
+                }
+                old = Some(image);
+            }
+            (old, write_at(file, offset, page))
+        })
+    }
+
+    /// Attach a version store, or detach it with `None`.
+    pub fn set_versions(&mut self, versions: Option<Arc<VersionStore>>) {
+        self.versions = versions;
+    }
+
+    /// Undo the open write of the attached version store: put back every
+    /// page image it saved, drop pages from `page_count` on and sync. Does
+    /// nothing without a store.
+    pub fn rollback(&mut self, page_count: u64) -> io::Result<()> {
+        let Some(versions) = self.versions.clone() else {
+            return Ok(());
+        };
+        versions.rollback(|images| {
+            for (&number, image) in images {
+                let offset = self.existing_offset(number)?;
+                write_at(
+                    self.file
+                        .get_mut()
+                        .unwrap_or_else(|poison| poison.into_inner()),
+                    offset,
+                    image,
+                )?;
+            }
+            self.truncate(page_count)?;
+            self.sync()
+        })
     }
 
     /// Append one full page and return its zero-based page number.
@@ -113,6 +174,25 @@ impl Pager {
         file.write_all(page)?;
         self.page_count += 1;
         Ok(number)
+    }
+
+    /// Drop every page from `page_count` on, shrinking the file. Used to
+    /// throw away pages a rolled back transaction appended. Asking for more
+    /// pages than the file holds is an error.
+    pub fn truncate(&mut self, page_count: u64) -> io::Result<()> {
+        if page_count > self.page_count {
+            return Err(io::Error::new(
+                io::ErrorKind::InvalidInput,
+                "cannot truncate to more pages than the file holds",
+            ));
+        }
+        let len = page_offset(page_count)?;
+        self.file
+            .get_mut()
+            .unwrap_or_else(|poison| poison.into_inner())
+            .set_len(len)?;
+        self.page_count = page_count;
+        Ok(())
     }
 
     fn existing_offset(&self, number: u64) -> io::Result<u64> {
@@ -134,7 +214,23 @@ impl Pager {
     }
 }
 
-fn page_offset(number: u64) -> io::Result<u64> {
+impl PageSource for Pager {
+    fn page_count(&self) -> u64 {
+        Pager::page_count(self)
+    }
+
+    fn read_page(&self, number: u64, page: &mut [u8; PAGE_SIZE]) -> io::Result<()> {
+        Pager::read_page(self, number, page)
+    }
+}
+
+fn write_at(file: &mut File, offset: u64, page: &[u8; PAGE_SIZE]) -> io::Result<()> {
+    file.seek(SeekFrom::Start(offset))?;
+    file.write_all(page)
+}
+
+/// Where page `number` starts in the file.
+pub(crate) fn page_offset(number: u64) -> io::Result<u64> {
     number
         .checked_add(2)
         .and_then(|end_page| end_page.checked_mul(PAGE_SIZE as u64))
@@ -177,6 +273,69 @@ mod tests {
         fn drop(&mut self) {
             let _ = fs::remove_dir_all(&self.0);
         }
+    }
+
+    #[test]
+    fn writes_save_committed_images_for_snapshots_and_roll_back() {
+        use crate::mvcc::{Head, VersionStore};
+
+        let temp = TempDir::new();
+        let mut pager = Pager::create(temp.db()).unwrap();
+        for byte in 0..3u8 {
+            pager.append_page(&[byte; PAGE_SIZE]).unwrap();
+        }
+        let store = Arc::new(VersionStore::new(Head {
+            catalog: crate::catalog::Catalog::new(),
+            page_count: 3,
+        }));
+        pager.set_versions(Some(Arc::clone(&store)));
+        let (ts, _) = store.begin();
+        let as_of = |pager: &Pager, number: u64| {
+            let mut page = [0; PAGE_SIZE];
+            store
+                .read_page(number, ts, &mut page, |out| pager.read_page(number, out))
+                .unwrap();
+            page[0]
+        };
+        pager.write_page(1, &[11; PAGE_SIZE]).unwrap();
+        pager.write_page(1, &[12; PAGE_SIZE]).unwrap();
+        let added = pager.append_page(&[13; PAGE_SIZE]).unwrap();
+        pager.write_page(added, &[14; PAGE_SIZE]).unwrap();
+        assert_eq!(store.saved_images(), 1, "only page 1 was committed");
+        assert_eq!(as_of(&pager, 1), 1);
+        let mut page = [0; PAGE_SIZE];
+        pager.read_page(1, &mut page).unwrap();
+        assert_eq!(page[0], 12, "the writer reads its own change");
+
+        pager.rollback(3).unwrap();
+        assert_eq!(pager.page_count(), 3);
+        pager.read_page(1, &mut page).unwrap();
+        assert_eq!(page, [1; PAGE_SIZE]);
+        assert_eq!(store.saved_images(), 0);
+        store.end(ts);
+    }
+
+    #[test]
+    fn truncate_drops_trailing_pages_and_survives_reopen() {
+        let temp = TempDir::new();
+        let mut pager = Pager::create(temp.db()).unwrap();
+        for byte in 0..4u8 {
+            pager.append_page(&[byte; PAGE_SIZE]).unwrap();
+        }
+        pager.truncate(2).unwrap();
+        assert_eq!(pager.page_count(), 2);
+        let mut page = [0; PAGE_SIZE];
+        assert!(pager.read_page(2, &mut page).is_err());
+        assert!(pager.truncate(3).is_err());
+        assert_eq!(pager.append_page(&[9; PAGE_SIZE]).unwrap(), 2);
+        pager.sync().unwrap();
+        drop(pager);
+        let pager = Pager::open(temp.db()).unwrap();
+        assert_eq!(pager.page_count(), 3);
+        pager.read_page(1, &mut page).unwrap();
+        assert_eq!(page, [1; PAGE_SIZE]);
+        pager.read_page(2, &mut page).unwrap();
+        assert_eq!(page, [9; PAGE_SIZE]);
     }
 
     #[test]

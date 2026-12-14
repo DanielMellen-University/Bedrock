@@ -6,7 +6,7 @@ use std::{
     num::NonZeroUsize,
 };
 
-use crate::pager::{PAGE_SIZE, Pager};
+use crate::pager::{PAGE_SIZE, PageSource, Pager};
 
 pub type Page = [u8; PAGE_SIZE];
 
@@ -157,17 +157,18 @@ impl Pages for BufferPool {
     }
 }
 
-/// Reads pages from a shared pager and keeps each one after its first read.
+/// Reads pages from a shared page source and keeps each one after its first
+/// read.
 ///
 /// This lets many readers walk a tree at once, each with its own reader, while
-/// the pager stays behind a shared reference.
+/// the pager (or a snapshot of it) stays behind a shared reference.
 pub struct PagerReader<'a> {
-    pager: &'a Pager,
+    pager: &'a dyn PageSource,
     pages: BTreeMap<u64, Box<Page>>,
 }
 
 impl<'a> PagerReader<'a> {
-    pub fn new(pager: &'a Pager) -> Self {
+    pub fn new(pager: &'a dyn PageSource) -> Self {
         Self {
             pager,
             pages: BTreeMap::new(),
