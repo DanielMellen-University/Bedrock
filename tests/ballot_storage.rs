@@ -1042,3 +1042,223 @@ mod restart {
         a_snapshot_past_the_log_survives_a_reopen,
     ]);
 }
+
+/// Cases that edit the journal file the way a crash or a bad disk would.
+mod files {
+    use super::*;
+
+    const HEADER: usize = 32;
+
+    fn journal(dir: &Path) -> PathBuf {
+        dir.join("raftlog")
+    }
+
+    fn open(dir: &Path) -> Result<BedrockStorage<FileMedium>> {
+        BedrockStorage::open(dir)
+    }
+
+    #[test]
+    fn both_durability_modes_survive_a_clean_reopen() {
+        for durability in [Durability::Fsync, Durability::Buffered] {
+            let temp = TempDir::new("durability");
+            {
+                let mut store = BedrockStorage::open_with(temp.path(), durability).unwrap();
+                store.save_hard_state(state(2, Some(1))).unwrap();
+                store.append(&run(1, 3, 2)).unwrap();
+            }
+            let store = BedrockStorage::open_with(temp.path(), durability).unwrap();
+            assert_eq!(store.hard_state().unwrap(), state(2, Some(1)));
+            assert_eq!(log_of(&store), run(1, 3, 2));
+        }
+    }
+
+    #[test]
+    fn the_journal_is_one_file_named_raftlog() {
+        let temp = TempDir::new("one-file");
+        {
+            let mut store = open(temp.path()).unwrap();
+            store.append(&run(1, 1, 1)).unwrap();
+        }
+        let names: Vec<_> = fs::read_dir(temp.path())
+            .unwrap()
+            .map(|e| e.unwrap().file_name().into_string().unwrap())
+            .collect();
+        assert_eq!(names, ["raftlog"]);
+        assert_eq!(&fs::read(journal(temp.path())).unwrap()[..8], b"BEDROCKR");
+    }
+
+    #[test]
+    fn a_torn_last_record_is_dropped_at_every_cut_point() {
+        let temp = TempDir::new("torn-setup");
+        {
+            let mut store = open(temp.path()).unwrap();
+            store.append(&run(1, 2, 1)).unwrap();
+        }
+        let two = fs::read(journal(temp.path())).unwrap();
+        {
+            let mut store = open(temp.path()).unwrap();
+            store.append(&run(3, 3, 1)).unwrap();
+        }
+        let three = fs::read(journal(temp.path())).unwrap();
+        for cut in two.len() + 1..three.len() {
+            let dir = TempDir::new("torn");
+            fs::write(journal(dir.path()), &three[..cut]).unwrap();
+            let mut store = open(dir.path()).unwrap();
+            assert_eq!(log_of(&store), run(1, 2, 1), "cut at byte {cut}");
+            assert_eq!(
+                fs::metadata(journal(dir.path())).unwrap().len(),
+                two.len() as u64,
+                "the torn bytes are trimmed"
+            );
+            store.append(&run(3, 4, 2)).unwrap();
+            drop(store);
+            let store = open(dir.path()).unwrap();
+            let mut want = run(1, 2, 1);
+            want.extend(run(3, 4, 2));
+            assert_eq!(log_of(&store), want);
+        }
+    }
+
+    #[test]
+    fn a_damaged_last_record_and_trailing_garbage_are_dropped() {
+        let temp = TempDir::new("garbage");
+        {
+            let mut store = open(temp.path()).unwrap();
+            store.append(&run(1, 1, 1)).unwrap();
+            store.append(&run(2, 2, 1)).unwrap();
+            store.append(&run(3, 3, 1)).unwrap();
+        }
+        let path = journal(temp.path());
+        let mut bytes = fs::read(&path).unwrap();
+        *bytes.last_mut().unwrap() ^= 0xff;
+        fs::write(&path, &bytes).unwrap();
+        let store = open(temp.path()).unwrap();
+        assert_eq!(log_of(&store), run(1, 2, 1));
+        drop(store);
+
+        let mut bytes = fs::read(&path).unwrap();
+        bytes.extend_from_slice(&[7, 0, 0, 0, 1, 2]);
+        fs::write(&path, &bytes).unwrap();
+        let store = open(temp.path()).unwrap();
+        assert_eq!(log_of(&store), run(1, 2, 1));
+    }
+
+    #[test]
+    fn damage_before_the_last_record_is_reported_not_repaired() {
+        let temp = TempDir::new("damage");
+        {
+            let mut store = open(temp.path()).unwrap();
+            for i in 1..=3 {
+                store.append(&run(i, i, 1)).unwrap();
+            }
+        }
+        let path = journal(temp.path());
+        let mut bad = fs::read(&path).unwrap();
+        bad[HEADER + 10] ^= 0xff;
+        fs::write(&path, &bad).unwrap();
+        match open(temp.path()) {
+            Err(StorageError::Corrupt { offset, .. }) => assert_eq!(offset, HEADER as u64),
+            other => panic!("expected corruption, got {:?}", other.map(|_| ())),
+        }
+        assert_eq!(fs::read(&path).unwrap(), bad, "nothing is rewritten");
+    }
+
+    #[test]
+    fn a_log_that_skips_an_index_is_reported() {
+        let temp = TempDir::new("gap");
+        let path = journal(temp.path());
+        let mut sizes = Vec::new();
+        {
+            let mut store = open(temp.path()).unwrap();
+            for i in 1..=3 {
+                store.append(&run(i, i, 1)).unwrap();
+                sizes.push(fs::metadata(&path).unwrap().len() as usize);
+            }
+        }
+        // Drop entry 2's record from the middle of the file.
+        let bytes = fs::read(&path).unwrap();
+        let mut gap = bytes[..sizes[0]].to_vec();
+        gap.extend_from_slice(&bytes[sizes[1]..]);
+        fs::write(&path, &gap).unwrap();
+        match open(temp.path()) {
+            Err(StorageError::Corrupt { offset, reason }) => {
+                assert_eq!(offset, sizes[0] as u64);
+                assert!(reason.contains("expected entry 2"), "{reason}");
+            }
+            other => panic!("expected corruption, got {:?}", other.map(|_| ())),
+        }
+    }
+
+    #[test]
+    fn a_leftover_temp_file_from_a_crashed_rewrite_is_removed() {
+        let temp = TempDir::new("leftover");
+        {
+            let mut store = open(temp.path()).unwrap();
+            store.append(&run(1, 5, 1)).unwrap();
+            store.save_snapshot(snap(3, 1, b"s")).unwrap();
+        }
+        fs::write(temp.path().join("raftlog.tmp"), b"half written").unwrap();
+        for _ in 0..2 {
+            let store = open(temp.path()).unwrap();
+            assert_eq!(store.snapshot().unwrap(), Some(snap(3, 1, b"s")));
+            assert_eq!(store.first_index().unwrap(), idx(4));
+            assert_eq!(log_of(&store), run(4, 5, 1));
+            assert!(!temp.path().join("raftlog.tmp").exists());
+        }
+    }
+
+    #[test]
+    fn a_file_that_is_not_a_journal_is_reported() {
+        let temp = TempDir::new("foreign");
+        fs::write(
+            journal(temp.path()),
+            b"definitely not a journal, but long enough",
+        )
+        .unwrap();
+        assert!(matches!(
+            open(temp.path()),
+            Err(StorageError::Corrupt { offset: 0, .. })
+        ));
+    }
+
+    #[test]
+    fn an_unknown_version_is_reported() {
+        let temp = TempDir::new("version");
+        {
+            open(temp.path()).unwrap();
+        }
+        let path = journal(temp.path());
+        let mut bytes = fs::read(&path).unwrap();
+        bytes[8] = 9;
+        fs::write(&path, &bytes).unwrap();
+        assert!(matches!(
+            open(temp.path()),
+            Err(StorageError::Corrupt { offset: 8, .. })
+                | Err(StorageError::Corrupt { offset: 28, .. })
+        ));
+    }
+
+    #[test]
+    fn a_journal_cut_inside_its_header_starts_over() {
+        let temp = TempDir::new("short-header");
+        {
+            open(temp.path()).unwrap();
+        }
+        let path = journal(temp.path());
+        let bytes = fs::read(&path).unwrap();
+        fs::write(&path, &bytes[..12]).unwrap();
+        let mut store = open(temp.path()).unwrap();
+        assert_eq!(store.last_index().unwrap(), LogIndex::ZERO);
+        store.append(&run(1, 1, 1)).unwrap();
+        assert_eq!(fs::read(&path).unwrap()[..HEADER], bytes[..HEADER]);
+    }
+
+    #[test]
+    fn a_missing_directory_is_created() {
+        let temp = TempDir::new("nested");
+        let dir = temp.path().join("a").join("b");
+        let mut store = open(&dir).unwrap();
+        store.append(&run(1, 1, 1)).unwrap();
+        assert!(journal(&dir).exists());
+    }
+}
