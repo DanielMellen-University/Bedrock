@@ -14,6 +14,7 @@ pub mod eval;
 pub mod index;
 pub mod join;
 pub mod lexer;
+pub mod mvcc;
 pub mod pager;
 pub mod parser;
 pub mod query;
