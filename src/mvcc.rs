@@ -207,6 +207,27 @@ impl VersionStore {
         }
     }
 
+    /// The head of the last commit.
+    pub fn head(&self) -> Arc<Head> {
+        Arc::clone(&self.read().head)
+    }
+
+    /// Undo the open write: hand every image it saved to `restore`, which
+    /// writes them back, while no snapshot reads a page. The saved images
+    /// are dropped even when `restore` fails.
+    pub fn rollback(
+        &self,
+        restore: impl FnOnce(&BTreeMap<u64, &Page>) -> io::Result<()>,
+    ) -> io::Result<()> {
+        let mut inner = self.write();
+        let pending = std::mem::take(&mut inner.pending);
+        let images: BTreeMap<u64, &Page> = pending
+            .iter()
+            .map(|(&number, image)| (number, &**image))
+            .collect();
+        restore(&images)
+    }
+
     /// How many page images are saved, for every page and version.
     pub fn saved_images(&self) -> usize {
         let inner = self.read();
@@ -333,6 +354,31 @@ mod tests {
         }
         assert_eq!(fake.store.saved_images(), 0);
         assert_eq!(fake.read(1, fake.store.committed()), 60);
+    }
+
+    #[test]
+    fn rollback_hands_back_the_images_the_write_saved() {
+        let fake = Fake::new(3);
+        let (ts, _) = fake.store.begin();
+        fake.write(0, 40);
+        fake.write(2, 42);
+        fake.write(2, 43);
+        fake.store
+            .rollback(|images| {
+                assert_eq!(images.keys().copied().collect::<Vec<_>>(), vec![0, 2]);
+                let mut file = fake.file.lock().unwrap();
+                for (&number, image) in images {
+                    file[number as usize].copy_from_slice(&image[..]);
+                }
+                Ok(())
+            })
+            .unwrap();
+        assert_eq!(fake.store.saved_images(), 0);
+        assert_eq!(fake.store.committed(), 0);
+        for number in 0..3 {
+            assert_eq!(fake.read(number, ts), number as u8);
+        }
+        fake.store.end(ts);
     }
 
     #[test]
