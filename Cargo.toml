@@ -6,3 +6,7 @@ description = "An embedded relational database engine in Rust with a B-tree, a w
 license = "MIT"
 repository = "https://github.com/DanielMellen-University/Bedrock"
 readme = "README.md"
+keywords = ["database", "sql", "embedded", "btree", "storage"]
+categories = ["database-implementations", "database"]
+
+[dependencies]
