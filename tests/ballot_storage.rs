@@ -817,3 +817,113 @@ fn a_payload_that_is_not_a_command_is_reported() {
     assert_eq!(decode_command(&[PUT, 1, 0, 0, 0]), None);
     assert_eq!(decode_command(&[NOOP, 0]), None);
 }
+
+fn log_of<S: Storage>(store: &S) -> Vec<Entry> {
+    store
+        .entries(
+            store.first_index().unwrap(),
+            store.last_index().unwrap().next(),
+        )
+        .unwrap()
+}
+
+fn state(term: u64, vote: Option<u64>) -> HardState {
+    HardState {
+        term: Term::new(term),
+        voted_for: vote.map(NodeId::new),
+    }
+}
+
+fn store_compacted_through_two<S: Storage>(store: &mut S) {
+    store
+        .append(&[
+            Entry::new(idx(1), Term::new(1), Command::Noop),
+            Entry::new(idx(2), Term::new(2), Command::Noop),
+        ])
+        .unwrap();
+    store.save_snapshot(snap(2, 2, b"state at two")).unwrap();
+}
+
+mod edges {
+    use super::*;
+
+    fn empty_log_bounds_allow_an_empty_range<S: Storage>(mut store: S) {
+        store.append(&[]).unwrap();
+        assert_eq!(store.first_index(), Ok(idx(1)));
+        assert_eq!(store.last_index(), Ok(LogIndex::ZERO));
+        assert_eq!(store.term_at(LogIndex::ZERO), Ok(Term::ZERO));
+        assert_eq!(store.entries(idx(1), idx(1)), Ok(vec![]));
+        assert_eq!(
+            store.term_at(idx(1)),
+            Err(StorageError::Unavailable { index: idx(1) })
+        );
+    }
+
+    fn far_future_lookup_reports_the_requested_index<S: Storage>(mut store: S) {
+        store
+            .append(&[Entry::new(idx(1), Term::new(1), Command::Noop)])
+            .unwrap();
+        let future = idx(u64::MAX);
+        assert_eq!(
+            store.term_at(future),
+            Err(StorageError::Unavailable { index: future })
+        );
+        assert_eq!(store.term_at(idx(1)), Ok(Term::new(1)));
+    }
+
+    fn fully_compacted_log_keeps_its_snapshot_boundary<S: Storage>(mut store: S) {
+        store_compacted_through_two(&mut store);
+        assert_eq!(store.first_index(), Ok(idx(3)));
+        assert_eq!(store.last_index(), Ok(idx(2)));
+        assert_eq!(store.term_at(idx(2)), Ok(Term::new(2)));
+        assert_eq!(store.entries(idx(3), idx(3)), Ok(vec![]));
+        assert_eq!(
+            store.term_at(idx(1)),
+            Err(StorageError::Compacted { index: idx(1) })
+        );
+    }
+
+    fn zero_index_keeps_its_documented_term_after_compaction<S: Storage>(mut store: S) {
+        store_compacted_through_two(&mut store);
+        assert_eq!(store.term_at(LogIndex::ZERO), Ok(Term::ZERO));
+    }
+
+    fn empty_append_writes_nothing_and_changes_nothing<S: Storage>(mut store: S) {
+        store.append(&run(1, 2, 1)).unwrap();
+        store.append(&[]).unwrap();
+        assert_eq!(log_of(&store), run(1, 2, 1));
+    }
+
+    fn a_rejected_batch_leaves_the_log_whole<S: Storage>(mut store: S) {
+        store.append(&run(1, 2, 2)).unwrap();
+        let bad = [entry(3, 2), entry(4, 1)];
+        assert_eq!(
+            store.append(&bad),
+            Err(StorageError::TermWentBack {
+                index: idx(4),
+                term: Term::new(1),
+                previous: Term::new(2),
+            })
+        );
+        assert_eq!(log_of(&store), run(1, 2, 2));
+    }
+
+    fn a_snapshot_matching_the_log_end_empties_the_log<S: Storage>(mut store: S) {
+        store.append(&run(1, 3, 1)).unwrap();
+        store.save_snapshot(snap(3, 1, b"all")).unwrap();
+        assert_eq!(store.first_index(), Ok(idx(4)));
+        assert_eq!(store.last_index(), Ok(idx(3)));
+        store.append(&run(4, 5, 1)).unwrap();
+        assert_eq!(log_of(&store), run(4, 5, 1));
+    }
+
+    both_backends!([
+        empty_log_bounds_allow_an_empty_range,
+        far_future_lookup_reports_the_requested_index,
+        fully_compacted_log_keeps_its_snapshot_boundary,
+        zero_index_keeps_its_documented_term_after_compaction,
+        empty_append_writes_nothing_and_changes_nothing,
+        a_rejected_batch_leaves_the_log_whole,
+        a_snapshot_matching_the_log_end_empties_the_log,
+    ]);
+}
