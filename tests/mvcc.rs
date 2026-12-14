@@ -129,3 +129,75 @@ fn a_new_reader_sees_every_commit_before_it_and_none_after() {
         vec![vec![int(8)]]
     );
 }
+
+#[test]
+fn indexed_lookups_and_joins_read_the_snapshot_too() {
+    let temp = TempDir::new();
+    let db = accounts(&temp);
+    db.execute_sql(
+        "CREATE INDEX accounts_balance ON accounts (balance); \
+         CREATE TABLE notes (account INTEGER, body TEXT); \
+         INSERT INTO notes VALUES (1, 'first'), (2, 'second'), (3, 'third')",
+    )
+    .unwrap();
+    let values: Vec<String> = (10..300)
+        .map(|i| format!("({i}, 'user{i}', {})", i % 40))
+        .collect();
+    db.execute_sql(&format!(
+        "INSERT INTO accounts VALUES {}",
+        values.join(", ")
+    ))
+    .unwrap();
+    let reader = db.snapshot().unwrap();
+    let indexed = "SELECT id FROM accounts WHERE balance = 25 ORDER BY id";
+    let scanned = "SELECT id FROM accounts WHERE balance + 0 = 25 ORDER BY id";
+    let joined = "SELECT a.owner, n.body FROM accounts AS a \
+                  INNER JOIN notes AS n ON n.account = a.id ORDER BY a.id";
+    assert!(
+        reader
+            .explain(indexed)
+            .unwrap()
+            .starts_with("SEARCH accounts USING INDEX")
+    );
+    let before = (read(&reader, indexed), read(&reader, joined));
+    assert_eq!(before.0, read(&reader, scanned));
+    assert_eq!(before.0.len(), 7);
+
+    db.execute_sql(
+        "UPDATE accounts SET balance = 25 WHERE balance = 5; \
+         DELETE FROM accounts WHERE balance = 25 AND id % 3 = 0; \
+         UPDATE accounts SET owner = 'gone' WHERE id = 2; \
+         DELETE FROM notes WHERE account = 1; \
+         INSERT INTO notes VALUES (2, 'extra')",
+    )
+    .unwrap();
+    db.execute_sql("DROP INDEX accounts_balance").unwrap();
+    db.execute_sql("CREATE INDEX accounts_owner ON accounts (owner)")
+        .unwrap();
+
+    assert_eq!(read(&reader, indexed), before.0);
+    assert_eq!(read(&reader, scanned), before.0);
+    assert_eq!(read(&reader, joined), before.1);
+    assert!(reader.catalog().index("accounts_owner").is_none());
+
+    let fresh = db.snapshot().unwrap();
+    assert_eq!(fresh.explain(indexed).unwrap(), "SCAN accounts");
+    let now = read(&fresh, scanned);
+    assert_eq!(
+        now.len(),
+        9,
+        "14 rows now have balance 25 and 5 were deleted"
+    );
+    assert!(
+        now.iter()
+            .all(|row| matches!(row[0], Value::Integer(id) if id % 3 != 0))
+    );
+    assert_eq!(
+        read(&fresh, joined),
+        vec![
+            vec![text("gone"), text("second")],
+            vec![text("gone"), text("extra")],
+            vec![text("cy"), text("third")],
+        ]
+    );
+}
