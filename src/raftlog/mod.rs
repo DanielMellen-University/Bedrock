@@ -5,18 +5,16 @@
 //! Entries are opaque byte payloads, so the layer knows nothing about the
 //! caller's types.
 
-#[allow(dead_code)]
 mod codec;
 mod error;
-#[allow(dead_code)]
 mod frame;
 mod medium;
-#[allow(dead_code)]
 mod record;
-#[allow(dead_code)]
 mod state;
+mod store;
 mod types;
 
 pub use error::{RaftLogError, Result};
 pub use medium::{FileMedium, Medium, MemIo, MemMedium};
+pub use store::{Durability, RaftStore};
 pub use types::{HardState, LogEntry, Snapshot, SnapshotMeta};

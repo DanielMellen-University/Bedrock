@@ -1,0 +1,350 @@
+//! The store itself: a journal on a [`Medium`] plus the in-memory view
+//! replayed from it.
+
+use std::path::Path;
+
+use super::frame::{self, HEADER_LEN};
+use super::medium::{FileMedium, Medium};
+use super::record::Record;
+use super::state::State;
+use super::{HardState, LogEntry, RaftLogError, Result, Snapshot};
+use crate::wal::LogIo;
+
+/// How hard each write tries to reach the disk.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub enum Durability {
+    /// Sync every write before the call returns. Survives power loss, so a
+    /// node can send its reply as soon as a call succeeds.
+    #[default]
+    Fsync,
+    /// Hand writes to the operating system without syncing. Survives the
+    /// process crashing but not the machine losing power.
+    Buffered,
+}
+
+/// A Raft node's durable log and state.
+///
+/// Every mutating call writes one checksummed record to the journal and, in
+/// [`Durability::Fsync`] mode, syncs it before returning. Opening the store
+/// replays the journal, so a call that returned is never lost and a call cut
+/// short by a crash is never half applied.
+pub struct RaftStore<M: Medium = FileMedium> {
+    #[allow(dead_code)]
+    medium: M,
+    io: M::Io,
+    /// Byte length of the journal, header included.
+    end: u64,
+    state: State,
+    durability: Durability,
+}
+
+fn io_error(action: &'static str) -> impl FnOnce(std::io::Error) -> RaftLogError {
+    move |error| RaftLogError::io(action, &error)
+}
+
+impl RaftStore<FileMedium> {
+    /// Opens the store kept in `dir`, creating it when it is missing.
+    pub fn open(dir: impl AsRef<Path>) -> Result<Self> {
+        Self::open_with(dir, Durability::default())
+    }
+
+    /// Like [`RaftStore::open`] with a chosen [`Durability`].
+    pub fn open_with(dir: impl AsRef<Path>, durability: Durability) -> Result<Self> {
+        let medium = FileMedium::new(dir.as_ref()).map_err(io_error("create the directory"))?;
+        Self::open_medium(medium, durability)
+    }
+}
+
+impl<M: Medium> RaftStore<M> {
+    /// Opens the store on any [`Medium`], replaying the journal.
+    ///
+    /// A torn last record, which is what a crash leaves, is cut off. Damage
+    /// a crash can't cause is reported as [`RaftLogError::Corrupt`] and
+    /// nothing is rewritten.
+    pub fn open_medium(mut medium: M, durability: Durability) -> Result<Self> {
+        let mut io = medium
+            .open_journal()
+            .map_err(io_error("open the journal"))?;
+        let size = io.size().map_err(io_error("read the journal"))?;
+        let mut bytes = vec![0; size as usize];
+        io.read_at(0, &mut bytes)
+            .map_err(io_error("read the journal"))?;
+
+        if size < HEADER_LEN as u64 {
+            if !frame::is_header_prefix(&bytes) {
+                return Err(RaftLogError::corrupt(0, "not a raft log journal"));
+            }
+            io.set_len(0).map_err(io_error("start the journal"))?;
+            io.write_at(0, &frame::header())
+                .map_err(io_error("start the journal"))?;
+            io.sync().map_err(io_error("start the journal"))?;
+            return Ok(RaftStore {
+                medium,
+                io,
+                end: HEADER_LEN as u64,
+                state: State::default(),
+                durability,
+            });
+        }
+
+        frame::check_header(&bytes[..HEADER_LEN])?;
+        let body = &bytes[HEADER_LEN..];
+        let found = frame::scan(body, HEADER_LEN as u64)?;
+        let mut state = State::default();
+        let mut offset = HEADER_LEN as u64;
+        for payload in &found.payloads {
+            let record = Record::decode(payload)
+                .ok_or_else(|| RaftLogError::corrupt(offset, "unreadable record"))?;
+            state
+                .replay(&record)
+                .map_err(|error| RaftLogError::corrupt(offset, error.to_string()))?;
+            offset += (payload.len() + 8) as u64;
+        }
+        let end = HEADER_LEN as u64 + found.valid_len as u64;
+        if end < size {
+            io.set_len(end).map_err(io_error("trim the journal"))?;
+            io.sync().map_err(io_error("trim the journal"))?;
+        }
+        Ok(RaftStore {
+            medium,
+            io,
+            end,
+            state,
+            durability,
+        })
+    }
+
+    /// The durability this store was opened with.
+    pub fn durability(&self) -> Durability {
+        self.durability
+    }
+
+    /// Byte length of the journal, header included.
+    pub fn journal_len(&self) -> u64 {
+        self.end
+    }
+
+    /// Checks `record`, writes it to the journal and applies it.
+    fn commit(&mut self, record: Record) -> Result<()> {
+        self.state.check(&record)?;
+        let frame = frame::encode_frame(&record.encode())?;
+        let written = self
+            .io
+            .write_at(self.end, &frame)
+            .and_then(|()| match self.durability {
+                Durability::Fsync => self.io.sync(),
+                Durability::Buffered => Ok(()),
+            });
+        if let Err(error) = written {
+            let _ = self.io.set_len(self.end);
+            return Err(RaftLogError::io("write the journal", &error));
+        }
+        self.end += frame.len() as u64;
+        self.state.apply(&record);
+        Ok(())
+    }
+
+    /// Returns the saved term and vote. A fresh store returns term zero and no vote.
+    pub fn hard_state(&self) -> HardState {
+        self.state.hard_state()
+    }
+
+    /// Saves the term and vote, replacing what was there.
+    pub fn save_hard_state(&mut self, state: HardState) -> Result<()> {
+        if state == self.state.hard_state() {
+            return Ok(());
+        }
+        self.commit(Record::HardState(state))
+    }
+
+    /// Index of the first entry still in the log. When the log is empty this
+    /// is one past [`RaftStore::last_index`].
+    pub fn first_index(&self) -> u64 {
+        self.state.first_index()
+    }
+
+    /// Index of the last entry in the log, or zero when there are none.
+    pub fn last_index(&self) -> u64 {
+        self.state.last_index()
+    }
+
+    /// Returns the term of the entry at `index`. Index zero has term zero,
+    /// and the last index covered by the snapshot has the snapshot's term.
+    pub fn term_at(&self, index: u64) -> Result<u64> {
+        self.state.term_at(index)
+    }
+
+    /// Returns the entries from `from` up to but not including `to`.
+    pub fn entries(&self, from: u64, to: u64) -> Result<Vec<LogEntry>> {
+        self.state.entries(from, to)
+    }
+
+    /// Returns the latest saved snapshot, if there is one.
+    pub fn snapshot(&self) -> Option<Snapshot> {
+        self.state.snapshot()
+    }
+
+    /// Returns the value stored for `key`.
+    pub fn kv_get(&self, key: &[u8]) -> Option<Vec<u8>> {
+        self.state.kv_get(key)
+    }
+
+    /// Returns every key and value, sorted by key.
+    pub fn kv_pairs(&self) -> Vec<(Vec<u8>, Vec<u8>)> {
+        self.state.kv_pairs()
+    }
+
+    /// Adds entries to the end of the log in one atomic step. The first one
+    /// must sit right after the current last entry and the rest must follow
+    /// in order, with terms that never go down.
+    pub fn append(&mut self, entries: &[LogEntry]) -> Result<()> {
+        if entries.is_empty() {
+            return Ok(());
+        }
+        self.commit(Record::Append(entries.to_vec()))
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::super::MemMedium;
+    use super::super::state::tests::run;
+    use super::*;
+
+    fn open(medium: &MemMedium) -> RaftStore<MemMedium> {
+        RaftStore::open_medium(medium.clone(), Durability::Fsync).unwrap()
+    }
+
+    #[test]
+    fn a_fresh_store_is_empty_and_writes_a_header() {
+        let medium = MemMedium::new();
+        let store = open(&medium);
+        assert_eq!(store.hard_state(), HardState::default());
+        assert_eq!((store.first_index(), store.last_index()), (1, 0));
+        assert_eq!(store.journal_len(), HEADER_LEN as u64);
+        assert_eq!(medium.durable_bytes().len(), HEADER_LEN);
+    }
+
+    #[test]
+    fn hard_state_and_entries_survive_a_reopen() {
+        let medium = MemMedium::new();
+        let mut store = open(&medium);
+        let state = HardState {
+            term: 3,
+            voted_for: Some(2),
+        };
+        store.save_hard_state(state).unwrap();
+        store.append(&run(1, 3, 1)).unwrap();
+        store.append(&run(4, 5, 3)).unwrap();
+        drop(store);
+        let store = open(&medium);
+        assert_eq!(store.hard_state(), state);
+        assert_eq!(store.last_index(), 5);
+        let mut want = run(2, 3, 1);
+        want.extend(run(4, 4, 3));
+        assert_eq!(store.entries(2, 5).unwrap(), want);
+    }
+
+    #[test]
+    fn a_synced_write_survives_a_crash() {
+        let medium = MemMedium::new();
+        let mut store = open(&medium);
+        store.append(&run(1, 2, 1)).unwrap();
+        drop(store);
+        medium.crash();
+        assert_eq!(open(&medium).last_index(), 2);
+    }
+
+    #[test]
+    fn a_buffered_write_is_lost_in_a_crash() {
+        let medium = MemMedium::new();
+        let mut store = RaftStore::open_medium(medium.clone(), Durability::Buffered).unwrap();
+        store.append(&run(1, 2, 1)).unwrap();
+        drop(store);
+        medium.crash();
+        assert_eq!(open(&medium).last_index(), 0);
+    }
+
+    #[test]
+    fn rejected_writes_leave_the_journal_alone() {
+        let medium = MemMedium::new();
+        let mut store = open(&medium);
+        store.append(&run(1, 2, 2)).unwrap();
+        let before = medium.bytes();
+        assert!(store.append(&run(4, 4, 2)).is_err());
+        assert!(store.append(&run(3, 3, 1)).is_err());
+        assert_eq!(medium.bytes(), before);
+    }
+
+    #[test]
+    fn a_failed_write_is_rolled_back() {
+        let medium = MemMedium::new();
+        let mut store = open(&medium);
+        store.append(&run(1, 2, 1)).unwrap();
+        let before = medium.bytes();
+        medium.set_fail_writes(true);
+        let err = store.append(&run(3, 3, 1)).unwrap_err();
+        assert!(matches!(err, RaftLogError::Io { .. }), "{err}");
+        assert_eq!(medium.bytes(), before);
+        assert_eq!(store.last_index(), 2);
+        medium.set_fail_writes(false);
+        store.append(&run(3, 3, 1)).unwrap();
+        assert_eq!(open(&medium).last_index(), 3);
+    }
+
+    #[test]
+    fn a_torn_last_record_is_cut_off_at_every_length() {
+        let medium = MemMedium::new();
+        let mut store = open(&medium);
+        store.append(&run(1, 2, 1)).unwrap();
+        let two = medium.bytes();
+        store.append(&run(3, 3, 1)).unwrap();
+        let three = medium.bytes();
+        drop(store);
+        for cut in two.len() + 1..three.len() {
+            let torn = MemMedium::new();
+            torn.set_bytes(three[..cut].to_vec());
+            let mut store = open(&torn);
+            assert_eq!(store.last_index(), 2, "cut at {cut}");
+            assert_eq!(torn.bytes(), two, "trimmed at {cut}");
+            store.append(&run(3, 4, 2)).unwrap();
+            assert_eq!(open(&torn).last_index(), 4);
+        }
+    }
+
+    #[test]
+    fn damage_before_the_last_record_is_reported_not_repaired() {
+        let medium = MemMedium::new();
+        let mut store = open(&medium);
+        store.append(&run(1, 1, 1)).unwrap();
+        store.append(&run(2, 2, 1)).unwrap();
+        drop(store);
+        let mut bytes = medium.bytes();
+        bytes[HEADER_LEN + 10] ^= 0xff;
+        medium.set_bytes(bytes.clone());
+        let err = RaftStore::open_medium(medium.clone(), Durability::Fsync)
+            .err()
+            .unwrap();
+        assert!(matches!(err, RaftLogError::Corrupt { offset, .. } if offset == HEADER_LEN as u64));
+        assert_eq!(medium.bytes(), bytes);
+    }
+
+    #[test]
+    fn a_foreign_file_is_not_a_journal() {
+        let medium = MemMedium::new();
+        medium.set_bytes(b"this is not a journal at all, sorry".to_vec());
+        assert!(matches!(
+            RaftStore::open_medium(medium.clone(), Durability::Fsync).err(),
+            Some(RaftLogError::Corrupt { .. })
+        ));
+    }
+
+    #[test]
+    fn a_crash_while_creating_the_journal_starts_over() {
+        let medium = MemMedium::new();
+        medium.set_bytes(frame::header()[..10].to_vec());
+        let store = open(&medium);
+        assert_eq!(store.last_index(), 0);
+        assert_eq!(medium.bytes().len(), HEADER_LEN);
+    }
+}

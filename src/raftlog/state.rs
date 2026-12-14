@@ -58,6 +58,7 @@ impl State {
     }
 
     /// The shortest list of records that rebuilds this state from nothing.
+    #[allow(dead_code)]
     pub fn records(&self) -> Vec<Record> {
         let mut records = Vec::new();
         if self.hard_state != HardState::default() {
