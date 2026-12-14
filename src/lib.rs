@@ -17,6 +17,7 @@ pub mod lexer;
 pub mod pager;
 pub mod parser;
 pub mod query;
+pub mod raftlog;
 pub mod recovery;
 pub mod shared;
 pub mod shell;
