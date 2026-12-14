@@ -2,11 +2,80 @@
 
 **Status: in development.**
 
-Bedrock is a small relational database written in Rust that you link into a program, the way SQLite works, plus a command-line shell for typing SQL. The storage design calls for an on-disk B-tree and a write-ahead log for crash recovery. It will also become the storage layer for [Ballot](https://github.com/DanielMellen-University/Ballot), a Raft key-value store.
+Bedrock is a small relational database written in Rust that you link into a program, the way SQLite works, plus a command-line shell for typing SQL. Data lives in one file on disk, stored in fixed 4 KiB pages with a B-tree for indexes and a write-ahead log for crash recovery. Bedrock uses only the Rust standard library and has no dependencies. It will also become the storage layer for [Ballot](https://github.com/DanielMellen-University/Ballot), a Raft key-value store.
 
+- [Quick start](#quick-start) builds the shell and runs a first session.
+- [Benchmarks](#benchmarks) has insert and lookup numbers.
 - [DESIGN.md](DESIGN.md) explains the locked decisions and how the pieces fit together.
 - [ROADMAP.md](ROADMAP.md) lists the milestones.
 - [BACKLOG.md](BACKLOG.md) is the ranked list of features to build.
+
+## Quick start
+
+You need Git and a recent stable Rust toolchain (edition 2024, so Rust 1.85 or newer). If you do not have Rust, install it from [rustup.rs](https://rustup.rs).
+
+Clone and build:
+
+```sh
+git clone https://github.com/DanielMellen-University/Bedrock.git
+cd Bedrock
+cargo build --release
+```
+
+Start the shell on a database file. The file is created if it does not exist:
+
+```sh
+./target/release/bedrock shop.db
+```
+
+`cargo run --release -- shop.db` does the same in one step. At the `bedrock>` prompt, type SQL ending with a semicolon, or a shell command starting with a dot:
+
+```text
+bedrock> CREATE TABLE items (
+   ...>     id INTEGER PRIMARY KEY,
+   ...>     name TEXT NOT NULL,
+   ...>     price REAL
+   ...> );
+Created table items
+bedrock> INSERT INTO items VALUES (1, 'lamp', 24.5), (2, 'desk', 180), (3, 'chair', 75);
+Inserted 3 rows
+bedrock> SELECT name, price FROM items WHERE price < 100 ORDER BY price;
+name  | price
+------+------
+lamp  | 24.5
+chair | 75.0
+(2 rows)
+bedrock> SELECT COUNT(*), AVG(price) FROM items;
+COUNT(*) | AVG(price)
+---------+------------------
+3        | 93.16666666666667
+(1 row)
+bedrock> UPDATE items SET price = price * 0.9 WHERE name = 'desk';
+Updated 1 row
+bedrock> DELETE FROM items WHERE name = 'chair';
+Deleted 1 row
+bedrock> .tables
+items
+bedrock> .schema items
+CREATE TABLE items (id INTEGER PRIMARY KEY, name TEXT NOT NULL, price REAL);
+bedrock> .quit
+```
+
+The rows are saved in `shop.db`, so they are still there the next time you open the file. `.help` lists the supported statements and shell commands.
+
+To run a script instead of typing, pipe it in. Piped input runs without prompts:
+
+```sh
+printf 'SELECT name, price FROM items;\n' | ./target/release/bedrock shop.db
+```
+
+```text
+name | price
+-----+------
+lamp | 24.5
+desk | 162.0
+(2 rows)
+```
 
 ## Build and test
 
@@ -14,6 +83,63 @@ Bedrock is a small relational database written in Rust that you link into a prog
 cargo build
 cargo test
 ```
+
+## Use it from Rust
+
+Add Bedrock as a path or Git dependency in your `Cargo.toml`:
+
+```toml
+[dependencies]
+bedrock = { git = "https://github.com/DanielMellen-University/Bedrock" }
+```
+
+Then open a file and run SQL:
+
+```rust
+use bedrock::engine::Database;
+
+fn main() -> Result<(), Box<dyn std::error::Error>> {
+    let mut db = Database::open_or_create("shop.db")?;
+    db.execute_sql("CREATE TABLE IF NOT EXISTS items (id INTEGER PRIMARY KEY, name TEXT, price REAL)")?;
+    db.execute_sql("INSERT INTO items VALUES (1, 'lamp', 24.5), (2, 'desk', 180)")?;
+    let cheap = db.query("SELECT name FROM items WHERE price < 100 ORDER BY price")?;
+    for row in &cheap.rows {
+        println!("{}", bedrock::shell::format_value(&row[0]));
+    }
+    Ok(())
+}
+```
+
+`execute_sql` runs one or more statements and returns what each one did. `query` runs a single `SELECT` and returns a `QueryResult` with `columns` and `rows`. To share one database between threads, wrap it in `shared::SharedDatabase` (see [One writer, many readers](#one-writer-many-readers)).
+
+## Benchmarks
+
+`examples/bench.rs` times inserts and lookups with `std::time::Instant`. It uses only the standard library. Run it with:
+
+```sh
+cargo run --release --example bench
+```
+
+Pass a row count to change the default of 100,000, as in `cargo run --release --example bench -- 50000`.
+
+What it measures, all with 100,000 rows and keys in random order:
+
+- **B-tree insert** and **B-tree lookup**: 8 byte keys and 8 byte values inserted straight into `btree::BTree` through a 1024 page buffer pool. The insert time includes the final flush to disk. Lookups run 100,000 times.
+- **SQL insert**: `INSERT` statements of 500 rows each into a table with `id INTEGER PRIMARY KEY, name TEXT, price REAL`, once without an index and once with a secondary index on `id`. Each statement is synced to disk before it returns.
+- **SQL lookup by id**: `SELECT name FROM t WHERE id = ?` with a different id each time. Without an index the query scans the whole table, so it runs 200 times; with the index it runs 100,000 times.
+
+Numbers below are from December 14, 2026 on a Linux x86_64 machine: 8 vCPUs (Intel Xeon), 15 GiB of RAM, Debian 13, rustc 1.100.1, release build, database files in the temporary directory. They are the median of three runs. Expect different numbers on other hardware and disks.
+
+| Benchmark | Operations | Time | Per second |
+| --- | ---: | ---: | ---: |
+| B-tree insert, random keys | 100,000 | 3.926 s | 25,468 |
+| B-tree lookup, random keys | 100,000 | 3.389 s | 29,510 |
+| SQL insert, no index | 100,000 | 7.315 s | 13,671 |
+| SQL insert, one secondary index | 100,000 | 10.893 s | 9,181 |
+| SQL lookup by id, full scan | 200 | 6.119 s | 33 |
+| SQL lookup by id, secondary index | 100,000 | 4.851 s | 20,615 |
+
+The index makes a lookup by id roughly 600 times faster than a full scan at this size, and the gap grows with the table because a scan reads every row. Inserts with the index are slower because each row also updates the index tree.
 
 ## Database file and pager
 
