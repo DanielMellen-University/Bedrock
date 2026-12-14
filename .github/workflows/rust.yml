@@ -14,10 +14,12 @@ jobs:
     steps:
       - uses: actions/checkout@v4
       - name: Install Rust stable
-        run: rustup toolchain install stable --profile minimal --component rustfmt --component clippy
+        run: rustup toolchain install stable --profile minimal --component rustfmt --component clippy --component rust-docs
       - name: Check formatting
         run: cargo +stable fmt --check
       - name: Lint
         run: cargo +stable clippy --all-targets -- -D warnings
       - name: Test
         run: cargo +stable test
+      - name: Build docs
+        run: RUSTDOCFLAGS=-Dwarnings cargo +stable doc --no-deps
