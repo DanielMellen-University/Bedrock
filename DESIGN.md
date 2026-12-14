@@ -15,7 +15,7 @@ Data is stored on disk in fixed-size pages arranged as a B-tree. Every change go
 | Language | Rust |
 | Shape | Embedded library plus a CLI shell |
 | Storage | B-tree pages on disk, write-ahead log, crash recovery |
-| Concurrency | One writer, many readers. MVCC is a later backlog item. |
+| Concurrency | One writer, many readers, plus snapshot reads that never wait for the writer (MVCC). |
 | SQL | CREATE TABLE, INSERT, SELECT with WHERE, UPDATE, DELETE, indexes, joins, and aggregates (COUNT, SUM, AVG, MIN, MAX, GROUP BY) |
 
 These decisions only change if Daniel changes them. The order of backlog items can change.
