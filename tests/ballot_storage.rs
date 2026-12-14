@@ -1,0 +1,510 @@
+#![allow(dead_code)]
+
+//! Ballot's storage tests, run against Bedrock.
+//!
+//! Ballot keeps a Raft node's term, vote, log, snapshot and key-value data
+//! behind a `Storage` trait. This file mirrors that trait's shape with a thin
+//! adapter over [`bedrock::raftlog::RaftStore`] and ports Ballot's storage
+//! test cases to it, so the backend is checked against exactly what Ballot
+//! asks of it. The restart and crash cases from Ballot's disk tests follow
+//! the same plan. Ballot item 14 wires the real trait; nothing here depends
+//! on the Ballot crate.
+
+use std::fs;
+use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicU64, Ordering};
+
+use bedrock::raftlog::{
+    Durability, FileMedium, HardState as RawHardState, LogEntry, Medium, MemMedium, RaftLogError,
+    RaftStore, Snapshot as RawSnapshot, SnapshotMeta as RawSnapshotMeta,
+};
+
+/// The types and trait Ballot's storage module exposes, in the same shape.
+mod ballot_shape {
+    macro_rules! id_type {
+        ($name:ident) => {
+            #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash, Default)]
+            pub struct $name(u64);
+
+            impl $name {
+                pub const ZERO: $name = $name(0);
+
+                pub fn new(value: u64) -> Self {
+                    $name(value)
+                }
+
+                pub fn get(self) -> u64 {
+                    self.0
+                }
+            }
+        };
+    }
+
+    id_type!(Term);
+    id_type!(LogIndex);
+    id_type!(NodeId);
+
+    impl LogIndex {
+        pub fn next(self) -> LogIndex {
+            LogIndex(self.0 + 1)
+        }
+    }
+
+    #[derive(Debug, Clone, PartialEq, Eq)]
+    pub enum Command {
+        Noop,
+        Put { key: Vec<u8>, value: Vec<u8> },
+        Delete { key: Vec<u8> },
+        Membership { members: Vec<NodeId> },
+    }
+
+    #[derive(Debug, Clone, PartialEq, Eq)]
+    pub struct Entry {
+        pub index: LogIndex,
+        pub term: Term,
+        pub command: Command,
+    }
+
+    impl Entry {
+        pub fn new(index: LogIndex, term: Term, command: Command) -> Self {
+            Entry {
+                index,
+                term,
+                command,
+            }
+        }
+    }
+
+    #[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+    pub struct HardState {
+        pub term: Term,
+        pub voted_for: Option<NodeId>,
+    }
+
+    #[derive(Debug, Clone, Copy, PartialEq, Eq)]
+    pub struct SnapshotMeta {
+        pub last_index: LogIndex,
+        pub last_term: Term,
+    }
+
+    #[derive(Debug, Clone, PartialEq, Eq)]
+    pub struct Snapshot {
+        pub meta: SnapshotMeta,
+        pub data: Vec<u8>,
+        pub members: Vec<NodeId>,
+    }
+
+    #[derive(Debug, Clone, PartialEq, Eq)]
+    pub enum StorageError {
+        Compacted {
+            index: LogIndex,
+        },
+        Unavailable {
+            index: LogIndex,
+        },
+        NotContiguous {
+            expected: LogIndex,
+            got: LogIndex,
+        },
+        TermWentBack {
+            index: LogIndex,
+            term: Term,
+            previous: Term,
+        },
+        StaleSnapshot {
+            have: LogIndex,
+            got: LogIndex,
+        },
+        Io {
+            action: String,
+            error: String,
+        },
+        Corrupt {
+            offset: u64,
+            reason: String,
+        },
+    }
+
+    pub type Result<T> = std::result::Result<T, StorageError>;
+
+    pub trait Storage {
+        fn hard_state(&self) -> Result<HardState>;
+        fn save_hard_state(&mut self, state: HardState) -> Result<()>;
+        fn first_index(&self) -> Result<LogIndex>;
+        fn last_index(&self) -> Result<LogIndex>;
+        fn term_at(&self, index: LogIndex) -> Result<Term>;
+        fn entries(&self, from: LogIndex, to: LogIndex) -> Result<Vec<Entry>>;
+        fn append(&mut self, entries: &[Entry]) -> Result<()>;
+        fn truncate_from(&mut self, index: LogIndex) -> Result<()>;
+        fn snapshot(&self) -> Result<Option<Snapshot>>;
+        fn save_snapshot(&mut self, snapshot: Snapshot) -> Result<()>;
+        fn kv_get(&self, key: &[u8]) -> Result<Option<Vec<u8>>>;
+        fn kv_put(&mut self, key: &[u8], value: &[u8]) -> Result<()>;
+        fn kv_delete(&mut self, key: &[u8]) -> Result<()>;
+        fn kv_pairs(&self) -> Result<Vec<(Vec<u8>, Vec<u8>)>>;
+        fn kv_replace(&mut self, pairs: Vec<(Vec<u8>, Vec<u8>)>) -> Result<()>;
+    }
+
+    /// A backend a crashed node can be brought back from.
+    pub trait Reopen: Storage + Sized {
+        fn reopen(self) -> Result<Self>;
+    }
+}
+
+use ballot_shape::*;
+
+impl From<RaftLogError> for StorageError {
+    fn from(error: RaftLogError) -> Self {
+        match error {
+            RaftLogError::Compacted { index } => StorageError::Compacted {
+                index: LogIndex::new(index),
+            },
+            RaftLogError::Unavailable { index } => StorageError::Unavailable {
+                index: LogIndex::new(index),
+            },
+            RaftLogError::NotContiguous { expected, got } => StorageError::NotContiguous {
+                expected: LogIndex::new(expected),
+                got: LogIndex::new(got),
+            },
+            RaftLogError::TermWentBack {
+                index,
+                term,
+                previous,
+            } => StorageError::TermWentBack {
+                index: LogIndex::new(index),
+                term: Term::new(term),
+                previous: Term::new(previous),
+            },
+            RaftLogError::StaleSnapshot { have, got } => StorageError::StaleSnapshot {
+                have: LogIndex::new(have),
+                got: LogIndex::new(got),
+            },
+            RaftLogError::Io { action, error } => StorageError::Io { action, error },
+            RaftLogError::Corrupt { offset, reason } => StorageError::Corrupt { offset, reason },
+        }
+    }
+}
+
+const NOOP: u8 = 0;
+const PUT: u8 = 1;
+const DELETE: u8 = 2;
+const MEMBERSHIP: u8 = 3;
+
+fn put_bytes(out: &mut Vec<u8>, bytes: &[u8]) {
+    out.extend_from_slice(&(bytes.len() as u32).to_le_bytes());
+    out.extend_from_slice(bytes);
+}
+
+/// Turns a command into the opaque payload Bedrock stores.
+fn encode_command(command: &Command) -> Vec<u8> {
+    let mut out = Vec::new();
+    match command {
+        Command::Noop => out.push(NOOP),
+        Command::Put { key, value } => {
+            out.push(PUT);
+            put_bytes(&mut out, key);
+            put_bytes(&mut out, value);
+        }
+        Command::Delete { key } => {
+            out.push(DELETE);
+            put_bytes(&mut out, key);
+        }
+        Command::Membership { members } => {
+            out.push(MEMBERSHIP);
+            out.extend_from_slice(&(members.len() as u32).to_le_bytes());
+            for member in members {
+                out.extend_from_slice(&member.get().to_le_bytes());
+            }
+        }
+    }
+    out
+}
+
+fn take<'a>(bytes: &mut &'a [u8], len: usize) -> Option<&'a [u8]> {
+    let (head, rest) = bytes.split_at_checked(len)?;
+    *bytes = rest;
+    Some(head)
+}
+
+fn take_u32(bytes: &mut &[u8]) -> Option<usize> {
+    Some(u32::from_le_bytes(take(bytes, 4)?.try_into().ok()?) as usize)
+}
+
+fn take_blob(bytes: &mut &[u8]) -> Option<Vec<u8>> {
+    let len = take_u32(bytes)?;
+    take(bytes, len).map(<[u8]>::to_vec)
+}
+
+fn decode_command(payload: &[u8]) -> Option<Command> {
+    let mut rest = payload;
+    let kind = take(&mut rest, 1)?[0];
+    let command = match kind {
+        NOOP => Command::Noop,
+        PUT => Command::Put {
+            key: take_blob(&mut rest)?,
+            value: take_blob(&mut rest)?,
+        },
+        DELETE => Command::Delete {
+            key: take_blob(&mut rest)?,
+        },
+        MEMBERSHIP => {
+            let count = take_u32(&mut rest)?;
+            let mut members = Vec::new();
+            for _ in 0..count {
+                let raw = take(&mut rest, 8)?;
+                members.push(NodeId::new(u64::from_le_bytes(raw.try_into().ok()?)));
+            }
+            Command::Membership { members }
+        }
+        _ => return None,
+    };
+    rest.is_empty().then_some(command)
+}
+
+fn to_raw_entry(entry: &Entry) -> LogEntry {
+    LogEntry::new(
+        entry.index.get(),
+        entry.term.get(),
+        encode_command(&entry.command),
+    )
+}
+
+fn from_raw_entry(raw: LogEntry) -> Result<Entry> {
+    let command = decode_command(&raw.payload).ok_or_else(|| StorageError::Corrupt {
+        offset: raw.index,
+        reason: "entry payload is not a command".into(),
+    })?;
+    Ok(Entry::new(
+        LogIndex::new(raw.index),
+        Term::new(raw.term),
+        command,
+    ))
+}
+
+/// Ballot's `Storage` trait on a Bedrock [`RaftStore`].
+struct BedrockStorage<M: Medium + Clone> {
+    store: RaftStore<M>,
+    medium: M,
+    durability: Durability,
+}
+
+impl<M: Medium + Clone> BedrockStorage<M> {
+    fn open_on(medium: M, durability: Durability) -> Result<Self> {
+        let store = RaftStore::open_medium(medium.clone(), durability)?;
+        Ok(BedrockStorage {
+            store,
+            medium,
+            durability,
+        })
+    }
+}
+
+impl BedrockStorage<MemMedium> {
+    fn in_memory() -> Self {
+        Self::open_on(MemMedium::new(), Durability::Fsync).unwrap()
+    }
+}
+
+impl BedrockStorage<FileMedium> {
+    fn open(dir: &Path) -> Result<Self> {
+        Self::open_with(dir, Durability::Fsync)
+    }
+
+    fn open_with(dir: &Path, durability: Durability) -> Result<Self> {
+        let medium =
+            FileMedium::new(dir).map_err(|e| RaftLogError::io("open the directory", &e))?;
+        Self::open_on(medium, durability)
+    }
+}
+
+impl<M: Medium + Clone> Storage for BedrockStorage<M> {
+    fn hard_state(&self) -> Result<HardState> {
+        let raw = self.store.hard_state();
+        Ok(HardState {
+            term: Term::new(raw.term),
+            voted_for: raw.voted_for.map(NodeId::new),
+        })
+    }
+
+    fn save_hard_state(&mut self, state: HardState) -> Result<()> {
+        Ok(self.store.save_hard_state(RawHardState {
+            term: state.term.get(),
+            voted_for: state.voted_for.map(NodeId::get),
+        })?)
+    }
+
+    fn first_index(&self) -> Result<LogIndex> {
+        Ok(LogIndex::new(self.store.first_index()))
+    }
+
+    fn last_index(&self) -> Result<LogIndex> {
+        Ok(LogIndex::new(self.store.last_index()))
+    }
+
+    fn term_at(&self, index: LogIndex) -> Result<Term> {
+        Ok(Term::new(self.store.term_at(index.get())?))
+    }
+
+    fn entries(&self, from: LogIndex, to: LogIndex) -> Result<Vec<Entry>> {
+        self.store
+            .entries(from.get(), to.get())?
+            .into_iter()
+            .map(from_raw_entry)
+            .collect()
+    }
+
+    fn append(&mut self, entries: &[Entry]) -> Result<()> {
+        let raw: Vec<LogEntry> = entries.iter().map(to_raw_entry).collect();
+        Ok(self.store.append(&raw)?)
+    }
+
+    fn truncate_from(&mut self, index: LogIndex) -> Result<()> {
+        Ok(self.store.truncate_from(index.get())?)
+    }
+
+    fn snapshot(&self) -> Result<Option<Snapshot>> {
+        Ok(self.store.snapshot().map(|raw| Snapshot {
+            meta: SnapshotMeta {
+                last_index: LogIndex::new(raw.meta.last_index),
+                last_term: Term::new(raw.meta.last_term),
+            },
+            data: raw.data,
+            members: raw.members.into_iter().map(NodeId::new).collect(),
+        }))
+    }
+
+    fn save_snapshot(&mut self, snapshot: Snapshot) -> Result<()> {
+        Ok(self.store.save_snapshot(RawSnapshot {
+            meta: RawSnapshotMeta {
+                last_index: snapshot.meta.last_index.get(),
+                last_term: snapshot.meta.last_term.get(),
+            },
+            data: snapshot.data,
+            members: snapshot.members.iter().map(|id| id.get()).collect(),
+        })?)
+    }
+
+    fn kv_get(&self, key: &[u8]) -> Result<Option<Vec<u8>>> {
+        Ok(self.store.kv_get(key))
+    }
+
+    fn kv_put(&mut self, key: &[u8], value: &[u8]) -> Result<()> {
+        Ok(self.store.kv_put(key, value)?)
+    }
+
+    fn kv_delete(&mut self, key: &[u8]) -> Result<()> {
+        Ok(self.store.kv_delete(key)?)
+    }
+
+    fn kv_pairs(&self) -> Result<Vec<(Vec<u8>, Vec<u8>)>> {
+        Ok(self.store.kv_pairs())
+    }
+
+    fn kv_replace(&mut self, pairs: Vec<(Vec<u8>, Vec<u8>)>) -> Result<()> {
+        Ok(self.store.kv_replace(pairs)?)
+    }
+}
+
+/// Closes the journal and opens it again, the way a new process would.
+impl<M: Medium + Clone> Reopen for BedrockStorage<M> {
+    fn reopen(self) -> Result<Self> {
+        let BedrockStorage {
+            store,
+            medium,
+            durability,
+        } = self;
+        drop(store);
+        BedrockStorage::open_on(medium, durability)
+    }
+}
+
+/// A fresh directory under the system temp dir, removed when dropped.
+struct TempDir(PathBuf);
+
+impl TempDir {
+    fn new(name: &str) -> Self {
+        static NEXT: AtomicU64 = AtomicU64::new(0);
+        let n = NEXT.fetch_add(1, Ordering::Relaxed);
+        let path =
+            std::env::temp_dir().join(format!("bedrock-ballot-{name}-{}-{n}", std::process::id()));
+        let _ = fs::remove_dir_all(&path);
+        fs::create_dir_all(&path).expect("create temp dir");
+        TempDir(path)
+    }
+
+    fn path(&self) -> &Path {
+        &self.0
+    }
+}
+
+impl Drop for TempDir {
+    fn drop(&mut self) {
+        let _ = fs::remove_dir_all(&self.0);
+    }
+}
+
+fn idx(n: u64) -> LogIndex {
+    LogIndex::new(n)
+}
+
+/// Makes an entry whose command is a put of its own index, so entries are
+/// easy to tell apart in assertions.
+fn entry(index: u64, term: u64) -> Entry {
+    Entry::new(
+        idx(index),
+        Term::new(term),
+        Command::Put {
+            key: format!("k{index}").into_bytes(),
+            value: format!("v{index}").into_bytes(),
+        },
+    )
+}
+
+fn snap(last_index: u64, last_term: u64, data: &[u8]) -> Snapshot {
+    Snapshot {
+        meta: SnapshotMeta {
+            last_index: idx(last_index),
+            last_term: Term::new(last_term),
+        },
+        data: data.to_vec(),
+        members: Vec::new(),
+    }
+}
+
+/// Makes entries `from..=to`, all in `term`.
+fn run(from: u64, to: u64, term: u64) -> Vec<Entry> {
+    (from..=to).map(|i| entry(i, term)).collect()
+}
+
+#[test]
+fn every_command_survives_the_payload_encoding() {
+    let commands = [
+        Command::Noop,
+        Command::Put {
+            key: b"k".to_vec(),
+            value: Vec::new(),
+        },
+        Command::Delete {
+            key: b"gone".to_vec(),
+        },
+        Command::Membership {
+            members: vec![NodeId::new(1), NodeId::new(7)],
+        },
+        Command::Membership { members: vec![] },
+    ];
+    let mut store = BedrockStorage::in_memory();
+    let entries: Vec<Entry> = commands
+        .iter()
+        .enumerate()
+        .map(|(i, command)| Entry::new(idx(i as u64 + 1), Term::new(1), command.clone()))
+        .collect();
+    store.append(&entries).unwrap();
+    assert_eq!(store.entries(idx(1), idx(6)).unwrap(), entries);
+}
+
+#[test]
+fn a_payload_that_is_not_a_command_is_reported() {
+    assert_eq!(decode_command(&[9]), None);
+    assert_eq!(decode_command(&[PUT, 1, 0, 0, 0]), None);
+    assert_eq!(decode_command(&[NOOP, 0]), None);
+}
