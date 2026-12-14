@@ -212,6 +212,28 @@ impl<M: Medium> RaftStore<M> {
         self.commit(Record::Snapshot(snapshot))
     }
 
+    /// Sets `key` to `value`.
+    pub fn kv_put(&mut self, key: &[u8], value: &[u8]) -> Result<()> {
+        self.commit(Record::KvPut {
+            key: key.to_vec(),
+            value: value.to_vec(),
+        })
+    }
+
+    /// Removes `key`. Removing a missing key is fine and writes nothing.
+    pub fn kv_delete(&mut self, key: &[u8]) -> Result<()> {
+        if self.state.kv_get(key).is_none() {
+            return Ok(());
+        }
+        self.commit(Record::KvDelete { key: key.to_vec() })
+    }
+
+    /// Replaces all key-value data with `pairs` in one atomic step. When a
+    /// key repeats, the last value wins.
+    pub fn kv_replace(&mut self, pairs: Vec<(Vec<u8>, Vec<u8>)>) -> Result<()> {
+        self.commit(Record::KvReplace(pairs))
+    }
+
     /// Removes the entry at `index` and everything after it. A follower does
     /// this when its log disagrees with the leader's. Entries inside the
     /// snapshot can't be removed. Truncating just past the end does nothing.
@@ -335,6 +357,41 @@ mod tests {
             store.save_snapshot(snap(4, 1, vec![])),
             Err(RaftLogError::StaleSnapshot { have: 4, got: 4 })
         );
+        assert_eq!(medium.bytes(), before);
+    }
+
+    #[test]
+    fn key_values_survive_a_reopen() {
+        let medium = MemMedium::new();
+        let mut store = open(&medium);
+        store.kv_put(b"a", b"1").unwrap();
+        store.kv_put(b"b", b"2").unwrap();
+        store.kv_delete(b"a").unwrap();
+        store.kv_put(b"c", b"3").unwrap();
+        drop(store);
+        let mut store = open(&medium);
+        assert_eq!(
+            store.kv_pairs(),
+            [
+                (b"b".to_vec(), b"2".to_vec()),
+                (b"c".to_vec(), b"3".to_vec())
+            ]
+        );
+        store
+            .kv_replace(vec![(b"x".to_vec(), b"9".to_vec())])
+            .unwrap();
+        drop(store);
+        let store = open(&medium);
+        assert_eq!(store.kv_pairs(), [(b"x".to_vec(), b"9".to_vec())]);
+        assert_eq!(store.kv_get(b"b"), None);
+    }
+
+    #[test]
+    fn deleting_a_missing_key_writes_nothing() {
+        let medium = MemMedium::new();
+        let mut store = open(&medium);
+        let before = medium.bytes();
+        store.kv_delete(b"missing").unwrap();
         assert_eq!(medium.bytes(), before);
     }
 
