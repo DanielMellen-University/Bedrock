@@ -10,9 +10,11 @@ mod codec;
 mod error;
 #[allow(dead_code)]
 mod frame;
+mod medium;
 #[allow(dead_code)]
 mod record;
 mod types;
 
 pub use error::{RaftLogError, Result};
+pub use medium::{Medium, MemIo, MemMedium};
 pub use types::{HardState, LogEntry, Snapshot, SnapshotMeta};
