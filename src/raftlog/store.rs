@@ -228,8 +228,14 @@ impl<M: Medium> RaftStore<M> {
     /// the snapshot's last entry with the same term, the entries after it
     /// stay. Otherwise the log no longer agrees with the snapshot and is
     /// cleared. A snapshot must reach past the one already saved.
+    ///
+    /// The journal is rewritten right after, so the compacted entries stop
+    /// taking space. If that rewrite fails the snapshot is still saved and
+    /// the old journal stays in use; call [`RaftStore::compact`] to retry.
     pub fn save_snapshot(&mut self, snapshot: Snapshot) -> Result<()> {
-        self.commit(Record::Snapshot(snapshot))
+        self.commit(Record::Snapshot(snapshot))?;
+        let _ = self.compact();
+        Ok(())
     }
 
     /// Sets `key` to `value`.
@@ -444,9 +450,8 @@ mod tests {
     fn compaction_shrinks_the_journal_and_keeps_every_answer() {
         let medium = MemMedium::new();
         let mut store = busy_store(&medium);
-        store.save_snapshot(snap(3, 1, vec![1, 2])).unwrap();
         let before = store.journal_len();
-        let log = store.entries(4, 9).unwrap();
+        let log = store.entries(1, 9).unwrap();
         store.compact().unwrap();
         assert!(
             store.journal_len() < before,
@@ -454,7 +459,8 @@ mod tests {
             store.journal_len()
         );
         assert_eq!(store.journal_len(), medium.bytes().len() as u64);
-        assert_eq!(store.entries(4, 9).unwrap(), log);
+        assert_eq!(store.entries(1, 9).unwrap(), log);
+        store.save_snapshot(snap(3, 1, vec![1, 2])).unwrap();
         drop(store);
         let store = open(&medium);
         assert_eq!(
@@ -464,7 +470,7 @@ mod tests {
                 voted_for: Some(3)
             }
         );
-        assert_eq!(store.entries(4, 9).unwrap(), log);
+        assert_eq!(store.entries(4, 9).unwrap(), log[3..].to_vec());
         assert_eq!(store.snapshot(), Some(snap(3, 1, vec![1, 2])));
         assert_eq!(store.kv_pairs(), [(b"counter".to_vec(), vec![19])]);
     }
@@ -501,6 +507,31 @@ mod tests {
         let mut store = open(&medium);
         store.compact().unwrap();
         assert_eq!(store.journal_len(), HEADER_LEN as u64);
+    }
+
+    #[test]
+    fn saving_a_snapshot_rewrites_the_journal_without_the_covered_entries() {
+        let medium = MemMedium::new();
+        let mut store = open(&medium);
+        store.append(&run(1, 40, 1)).unwrap();
+        let before = store.journal_len();
+        store.save_snapshot(snap(38, 1, vec![])).unwrap();
+        assert!(store.journal_len() < before);
+        assert_eq!(store.journal_len(), medium.bytes().len() as u64);
+        assert_eq!(store.entries(39, 41).unwrap(), run(39, 40, 1));
+        assert_eq!(open(&medium).entries(39, 41).unwrap(), run(39, 40, 1));
+    }
+
+    #[test]
+    fn a_snapshot_survives_when_the_rewrite_fails() {
+        let medium = MemMedium::new();
+        let mut store = open(&medium);
+        store.append(&run(1, 5, 1)).unwrap();
+        medium.set_fail_replace(true);
+        store.save_snapshot(snap(3, 1, vec![])).unwrap();
+        assert_eq!(store.first_index(), 4);
+        drop(store);
+        assert_eq!(open(&medium).first_index(), 4);
     }
 
     #[test]
