@@ -41,7 +41,7 @@ SQL text, to tokens (lexer), to a syntax tree (parser), to a plan that uses the 
 ## Dependencies
 
 - Nothing blocks Bedrock.
-- Ballot uses Bedrock for storage (backlog item 19). Until then Ballot uses an in-memory stand-in, so neither project waits on the other.
+- Ballot uses Bedrock for storage through `bedrock::raftlog` (backlog item 19). The API is in place and Ballot's storage tests are ported to run against it; Ballot switches its trait over in its own repo, so neither project waits on the other.
 
 ## Concepts to understand
 
