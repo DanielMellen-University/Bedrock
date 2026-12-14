@@ -24,7 +24,7 @@ use crate::{
     eval::{EvalError, Scope, eval},
     index::{self, Lookup},
     join,
-    pager::Pager,
+    pager::{PageSource, Pager},
     parser::{ParseError, parse_sql, parse_statement},
     query::{self, Source},
     table::{self, Row, RowId, TableError},
@@ -265,19 +265,36 @@ impl Database {
 }
 
 impl Database {
+    /// A read-only view of the latest pages and catalog.
+    pub(crate) fn view(&self) -> View<'_> {
+        View {
+            pages: &self.pager,
+            catalog: &self.catalog,
+        }
+    }
+
     fn schema(&self, name: &str) -> Result<TableSchema, EngineError> {
-        self.catalog
-            .table(name)
-            .cloned()
-            .ok_or_else(|| CatalogError::NoSuchTable(name.to_string()).into())
+        self.view().schema(name)
     }
 
     /// Every stored row of the table.
     fn rows(&self, schema: &TableSchema) -> Result<Vec<Row>, EngineError> {
-        match schema.root_page {
-            Some(root) => Ok(table::scan(&self.pager, root)?),
-            None => Ok(Vec::new()),
-        }
+        self.view().rows(schema)
+    }
+
+    fn select(&self, select: &Select) -> Result<QueryResult, EngineError> {
+        self.view().select(select)
+    }
+
+    /// How a `SELECT` would read its tables: `SCAN t` for a full scan, or
+    /// `SEARCH t USING INDEX i (a = ?)` for an index lookup, listing the
+    /// conditions the index serves. A `SELECT` with no `FROM` gives
+    /// `NO TABLE`. A join adds one line per joined table, such as
+    /// `LEFT JOIN SCAN orders AS o`, and every line names its alias. Only the
+    /// first table can use an index; joined tables are scanned for each of
+    /// its rows. Nothing runs, but a join's column names are still checked.
+    pub fn explain(&self, sql: &str) -> Result<String, EngineError> {
+        self.view().explain(sql)
     }
 
     /// The table's root page, allocating it on first use.
@@ -598,8 +615,35 @@ fn check_unique<'a>(
     Ok(())
 }
 
-impl Database {
-    fn select(&self, select: &Select) -> Result<QueryResult, EngineError> {
+/// A read-only view of a database: pages to read and the catalog that names
+/// them. A [`Database`] reads through a view of its own pager, and a
+/// snapshot reads through a view of the pages as they were when it began.
+#[derive(Clone, Copy)]
+pub(crate) struct View<'a> {
+    pub(crate) pages: &'a dyn PageSource,
+    pub(crate) catalog: &'a Catalog,
+}
+
+impl View<'_> {
+    pub(crate) fn schema(&self, name: &str) -> Result<TableSchema, EngineError> {
+        self.catalog
+            .table(name)
+            .cloned()
+            .ok_or_else(|| CatalogError::NoSuchTable(name.to_string()).into())
+    }
+
+    /// Every stored row of the table.
+    pub(crate) fn rows(&self, schema: &TableSchema) -> Result<Vec<Row>, EngineError> {
+        match schema.root_page {
+            Some(root) => Ok(table::scan(self.pages, root)?),
+            None => Ok(Vec::new()),
+        }
+    }
+}
+
+impl View<'_> {
+    /// Run a `SELECT` against these pages and this catalog.
+    pub(crate) fn select(&self, select: &Select) -> Result<QueryResult, EngineError> {
         query::check_supported(select)?;
         let Some(from) = &select.from else {
             return query::run(select, Source::no_table());
@@ -638,7 +682,7 @@ impl Database {
     /// Only the index pages on the way and the table pages holding those rows
     /// are read.
     fn index_rows(&self, lookup: &Lookup) -> Result<Vec<Row>, EngineError> {
-        let mut pages = PagerReader::new(&self.pager);
+        let mut pages = PagerReader::new(self.pages);
         let tree = BTree::open(&mut pages, lookup.root)?;
         let end = match &lookup.range.end {
             Some(end) => Bound::Excluded(end.as_slice()),
@@ -652,17 +696,10 @@ impl Database {
             .ok_or_else(|| {
                 TableError::Corrupt(format!("index {} has a key with no row id", lookup.index))
             })?;
-        Ok(table::fetch(&self.pager, &ids)?)
+        Ok(table::fetch(self.pages, &ids)?)
     }
 
-    /// How a `SELECT` would read its tables: `SCAN t` for a full scan, or
-    /// `SEARCH t USING INDEX i (a = ?)` for an index lookup, listing the
-    /// conditions the index serves. A `SELECT` with no `FROM` gives
-    /// `NO TABLE`. A join adds one line per joined table, such as
-    /// `LEFT JOIN SCAN orders AS o`, and every line names its alias. Only the
-    /// first table can use an index; joined tables are scanned for each of
-    /// its rows. Nothing runs, but a join's column names are still checked.
-    pub fn explain(&self, sql: &str) -> Result<String, EngineError> {
+    pub(crate) fn explain(&self, sql: &str) -> Result<String, EngineError> {
         let Statement::Select(select) = parse_statement(sql)? else {
             return Err(EngineError::Invalid(
                 "explain needs a SELECT statement".into(),
