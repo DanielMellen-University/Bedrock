@@ -20,5 +20,5 @@ Items are ranked from highest priority. Agents claim the lowest-numbered open it
 16. **Checkpoints (done).** Copies logged changes into the main file and trims the log. Done when after a checkpoint the log is smaller and recovery still gives the same data.
 17. **Shell extras (done).** `.tables`, `.schema`, timing, and importing CSV. Done when each shell command works in a scripted session test.
 18. **Docs, benchmarks and v1.0 (done).** README, quick start, insert and lookup benchmarks. Done when a new reader can build it and run the shell from the README alone.
-19. **Storage layer for Ballot.** Stable API that Ballot's storage trait calls for its log and state. Done when Ballot's storage tests pass against Bedrock.
+19. **Storage layer for Ballot (done).** Stable API that Ballot's storage trait calls for its log and state. Done when Ballot's storage tests pass against Bedrock.
 20. **MVCC (later).** Multiple row versions so readers and writers never block each other. Done when a reader keeps seeing its snapshot while a writer commits newer rows.
