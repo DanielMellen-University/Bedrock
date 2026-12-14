@@ -130,6 +130,13 @@ impl<M: Medium> RaftStore<M> {
         self.durability
     }
 
+    /// Makes every earlier write durable. Calls are already durable in
+    /// [`Durability::Fsync`] mode, so this is for [`Durability::Buffered`]
+    /// stores that batch several writes before one sync.
+    pub fn sync(&mut self) -> Result<()> {
+        self.io.sync().map_err(io_error("sync the journal"))
+    }
+
     /// Byte length of the journal, header included.
     pub fn journal_len(&self) -> u64 {
         self.end
@@ -654,6 +661,32 @@ mod tests {
         drop(store);
         medium.crash();
         assert_eq!(open(&medium).last_index(), 0);
+    }
+
+    #[test]
+    fn syncing_makes_buffered_writes_survive_a_crash() {
+        let medium = MemMedium::new();
+        let mut store = RaftStore::open_medium(medium.clone(), Durability::Buffered).unwrap();
+        store.append(&run(1, 2, 1)).unwrap();
+        store.sync().unwrap();
+        store.append(&run(3, 3, 1)).unwrap();
+        drop(store);
+        medium.crash();
+        assert_eq!(open(&medium).last_index(), 2);
+    }
+
+    #[test]
+    fn a_failed_sync_is_reported_and_rolled_back() {
+        let medium = MemMedium::new();
+        let mut store = open(&medium);
+        store.append(&run(1, 2, 1)).unwrap();
+        medium.set_fail_syncs(true);
+        assert!(store.append(&run(3, 3, 1)).is_err());
+        assert_eq!(store.last_index(), 2);
+        assert!(store.sync().is_err());
+        medium.set_fail_syncs(false);
+        medium.crash();
+        assert_eq!(open(&medium).last_index(), 2);
     }
 
     #[test]
