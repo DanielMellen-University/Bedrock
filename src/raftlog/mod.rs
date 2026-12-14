@@ -13,6 +13,8 @@ mod frame;
 mod medium;
 #[allow(dead_code)]
 mod record;
+#[allow(dead_code)]
+mod state;
 mod types;
 
 pub use error::{RaftLogError, Result};

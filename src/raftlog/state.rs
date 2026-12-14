@@ -1,0 +1,188 @@
+//! The in-memory view of the store.
+//!
+//! The journal is the source of truth. This is what replaying it builds and
+//! what every read is served from. Each change has a `check` that fails
+//! without touching anything and an `apply` that can't fail, so the store
+//! can check a change, write it to the journal and only then apply it.
+
+use std::collections::BTreeMap;
+
+use super::{HardState, LogEntry, RaftLogError, Result, Snapshot};
+
+#[derive(Debug, Default)]
+pub(crate) struct State {
+    hard_state: HardState,
+    /// Entries in order. `log[0]` is at index `offset + 1`.
+    log: Vec<LogEntry>,
+    /// Index of the last entry folded away before `log[0]`.
+    offset: u64,
+    /// Term of the entry at `offset`.
+    offset_term: u64,
+    snapshot: Option<Snapshot>,
+    kv: BTreeMap<Vec<u8>, Vec<u8>>,
+}
+
+impl State {
+    pub fn hard_state(&self) -> HardState {
+        self.hard_state
+    }
+
+    pub fn set_hard_state(&mut self, state: HardState) {
+        self.hard_state = state;
+    }
+
+    pub fn first_index(&self) -> u64 {
+        self.offset + 1
+    }
+
+    pub fn last_index(&self) -> u64 {
+        self.offset + self.log.len() as u64
+    }
+
+    fn position(&self, index: u64) -> usize {
+        (index - self.offset - 1) as usize
+    }
+
+    pub fn term_at(&self, index: u64) -> Result<u64> {
+        if index == 0 {
+            return Ok(0);
+        }
+        if index < self.offset {
+            return Err(RaftLogError::Compacted { index });
+        }
+        if index == self.offset {
+            return Ok(self.offset_term);
+        }
+        if index > self.last_index() {
+            return Err(RaftLogError::Unavailable { index });
+        }
+        Ok(self.log[self.position(index)].term)
+    }
+
+    /// Entries from `from` up to but not including `to`.
+    pub fn entries(&self, from: u64, to: u64) -> Result<Vec<LogEntry>> {
+        if from <= self.offset {
+            return Err(RaftLogError::Compacted { index: from });
+        }
+        let end = self.last_index() + 1;
+        if to > end {
+            return Err(RaftLogError::Unavailable { index: end });
+        }
+        if from >= to {
+            return Ok(Vec::new());
+        }
+        Ok(self.log[self.position(from)..self.position(to)].to_vec())
+    }
+
+    pub fn check_append(&self, entries: &[LogEntry]) -> Result<()> {
+        let mut previous = self.term_at(self.last_index())?;
+        for (expected, entry) in (self.last_index() + 1..).zip(entries) {
+            if entry.index != expected {
+                return Err(RaftLogError::NotContiguous {
+                    expected,
+                    got: entry.index,
+                });
+            }
+            if entry.term < previous {
+                return Err(RaftLogError::TermWentBack {
+                    index: entry.index,
+                    term: entry.term,
+                    previous,
+                });
+            }
+            previous = entry.term;
+        }
+        Ok(())
+    }
+
+    pub fn apply_append(&mut self, entries: &[LogEntry]) {
+        self.log.extend_from_slice(entries);
+    }
+}
+
+#[cfg(test)]
+pub(crate) mod tests {
+    use super::*;
+
+    pub fn run(from: u64, to: u64, term: u64) -> Vec<LogEntry> {
+        (from..=to)
+            .map(|i| LogEntry::new(i, term, format!("e{i}").into_bytes()))
+            .collect()
+    }
+
+    fn with_log(entries: &[LogEntry]) -> State {
+        let mut state = State::default();
+        state.check_append(entries).unwrap();
+        state.apply_append(entries);
+        state
+    }
+
+    #[test]
+    fn a_fresh_state_is_empty() {
+        let state = State::default();
+        assert_eq!(state.hard_state(), HardState::default());
+        assert_eq!((state.first_index(), state.last_index()), (1, 0));
+        assert_eq!(state.entries(1, 1), Ok(vec![]));
+        assert_eq!(state.term_at(0), Ok(0));
+        assert_eq!(
+            state.term_at(1),
+            Err(RaftLogError::Unavailable { index: 1 })
+        );
+    }
+
+    #[test]
+    fn appended_entries_read_back_by_range() {
+        let all = run(1, 5, 2);
+        let state = with_log(&all);
+        assert_eq!(state.last_index(), 5);
+        assert_eq!(state.entries(1, 6), Ok(all.clone()));
+        assert_eq!(state.entries(2, 4), Ok(all[1..3].to_vec()));
+        assert_eq!(state.entries(3, 3), Ok(vec![]));
+        assert_eq!(state.term_at(5), Ok(2));
+    }
+
+    #[test]
+    fn reads_outside_the_log_are_errors() {
+        let state = with_log(&run(1, 2, 1));
+        assert_eq!(
+            state.entries(1, 4),
+            Err(RaftLogError::Unavailable { index: 3 })
+        );
+        assert_eq!(
+            state.entries(0, 2),
+            Err(RaftLogError::Compacted { index: 0 })
+        );
+        assert_eq!(
+            state.term_at(u64::MAX),
+            Err(RaftLogError::Unavailable { index: u64::MAX })
+        );
+    }
+
+    #[test]
+    fn appends_must_be_contiguous_and_never_lower_the_term() {
+        let state = with_log(&run(1, 2, 3));
+        assert_eq!(
+            state.check_append(&run(4, 4, 3)),
+            Err(RaftLogError::NotContiguous {
+                expected: 3,
+                got: 4
+            })
+        );
+        assert_eq!(
+            state.check_append(&[run(3, 3, 3)[0].clone(), run(5, 5, 3)[0].clone()]),
+            Err(RaftLogError::NotContiguous {
+                expected: 4,
+                got: 5
+            })
+        );
+        assert_eq!(
+            state.check_append(&run(3, 3, 2)),
+            Err(RaftLogError::TermWentBack {
+                index: 3,
+                term: 2,
+                previous: 3
+            })
+        );
+        assert_eq!(state.check_append(&[]), Ok(()));
+    }
+}
