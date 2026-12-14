@@ -197,6 +197,14 @@ impl Database {
         &self.catalog
     }
 
+    pub(crate) fn pager(&self) -> &Pager {
+        &self.pager
+    }
+
+    pub(crate) fn pager_mut(&mut self) -> &mut Pager {
+        &mut self.pager
+    }
+
     /// Run SQL text holding one or more statements separated by `;`.
     ///
     /// Statements run in order and each one is saved before the next starts.

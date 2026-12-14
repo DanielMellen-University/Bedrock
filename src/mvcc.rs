@@ -17,11 +17,19 @@
 
 use std::{
     collections::{BTreeMap, HashMap},
-    io,
-    sync::{Arc, RwLock, RwLockReadGuard, RwLockWriteGuard},
+    fs::File,
+    io::{self, Read, Seek, SeekFrom},
+    path::{Path, PathBuf},
+    sync::{Arc, Mutex, RwLock, RwLockReadGuard, RwLockWriteGuard},
 };
 
-use crate::{catalog::Catalog, pager::PAGE_SIZE};
+use crate::{
+    ast::Statement,
+    catalog::Catalog,
+    engine::{Database, EngineError, ExecResult, QueryResult, View},
+    pager::{PAGE_SIZE, PageSource, page_offset},
+    parser::parse_statement,
+};
 
 /// One page image.
 pub type Page = [u8; PAGE_SIZE];
@@ -235,9 +243,243 @@ impl VersionStore {
     }
 }
 
+/// A database whose readers work from snapshots.
+///
+/// [`MvccDatabase::snapshot`] gives a [`Snapshot`] of the last commit. It
+/// keeps reading that commit's rows for as long as it is held, while the
+/// writer commits newer ones; neither waits for the other. Writes go one at
+/// a time. Share it between threads with an [`Arc`].
+pub struct MvccDatabase {
+    path: PathBuf,
+    store: Arc<VersionStore>,
+    writer: Mutex<Database>,
+}
+
+impl MvccDatabase {
+    /// Create a new database file, refusing to overwrite an existing path.
+    pub fn create(path: impl AsRef<Path>) -> Result<MvccDatabase, EngineError> {
+        MvccDatabase::wrap(path.as_ref(), Database::create(path.as_ref())?)
+    }
+
+    /// Open an existing database file.
+    pub fn open(path: impl AsRef<Path>) -> Result<MvccDatabase, EngineError> {
+        MvccDatabase::wrap(path.as_ref(), Database::open(path.as_ref())?)
+    }
+
+    /// Open the file at `path`, creating it first if it does not exist.
+    pub fn open_or_create(path: impl AsRef<Path>) -> Result<MvccDatabase, EngineError> {
+        MvccDatabase::wrap(path.as_ref(), Database::open_or_create(path.as_ref())?)
+    }
+
+    fn wrap(path: &Path, mut db: Database) -> Result<MvccDatabase, EngineError> {
+        let store = Arc::new(VersionStore::new(Head {
+            catalog: db.catalog().clone(),
+            page_count: db.pager().page_count(),
+        }));
+        db.pager_mut().set_versions(Some(Arc::clone(&store)));
+        Ok(MvccDatabase {
+            path: path.to_path_buf(),
+            store,
+            writer: Mutex::new(db),
+        })
+    }
+
+    /// A snapshot of the last commit. It never waits for the writer.
+    pub fn snapshot(&self) -> Result<Snapshot, EngineError> {
+        let file = File::open(&self.path)?;
+        let (ts, head) = self.store.begin();
+        Ok(Snapshot {
+            store: Arc::clone(&self.store),
+            ts,
+            head,
+            file: Mutex::new(file),
+        })
+    }
+
+    /// Run one `SELECT` on a fresh snapshot of the last commit.
+    pub fn query(&self, sql: &str) -> Result<QueryResult, EngineError> {
+        self.snapshot()?.query(sql)
+    }
+
+    /// The timestamp of the last commit.
+    pub fn committed(&self) -> Timestamp {
+        self.store.committed()
+    }
+
+    /// How many old page images open snapshots are holding in memory.
+    pub fn saved_versions(&self) -> usize {
+        self.store.saved_images()
+    }
+
+    /// How many snapshots are open.
+    pub fn open_snapshots(&self) -> usize {
+        self.store.open_snapshots()
+    }
+
+    /// Give back the plain database once no snapshot is open. With
+    /// snapshots still open, the database is handed back unchanged as the
+    /// error.
+    pub fn into_inner(self) -> Result<Database, Box<MvccDatabase>> {
+        if self.store.open_snapshots() > 0 {
+            return Err(Box::new(self));
+        }
+        let mut db = self
+            .writer
+            .into_inner()
+            .unwrap_or_else(|poison| poison.into_inner());
+        db.pager_mut().set_versions(None);
+        Ok(db)
+    }
+}
+
+/// A read-only view of one commit. Every query on it sees the same rows,
+/// indexes and tables, whatever the writer commits meanwhile. Dropping it
+/// lets the old page images it needed go.
+pub struct Snapshot {
+    store: Arc<VersionStore>,
+    ts: Timestamp,
+    head: Arc<Head>,
+    file: Mutex<File>,
+}
+
+impl Snapshot {
+    /// The commit this snapshot reads.
+    pub fn timestamp(&self) -> Timestamp {
+        self.ts
+    }
+
+    /// The table and index definitions as of this snapshot.
+    pub fn catalog(&self) -> &Catalog {
+        &self.head.catalog
+    }
+
+    fn view(&self) -> View<'_> {
+        View {
+            pages: self,
+            catalog: &self.head.catalog,
+        }
+    }
+
+    /// Run a single `SELECT` and return its rows as of this snapshot.
+    pub fn query(&self, sql: &str) -> Result<QueryResult, EngineError> {
+        match parse_statement(sql)? {
+            Statement::Select(select) => self.view().select(&select),
+            _ => Err(EngineError::Invalid(
+                "a snapshot only runs SELECT statements".into(),
+            )),
+        }
+    }
+
+    /// Run one parsed `SELECT` as of this snapshot.
+    pub fn execute_read(&self, statement: &Statement) -> Result<ExecResult, EngineError> {
+        match statement {
+            Statement::Select(select) => Ok(ExecResult::Rows(self.view().select(select)?)),
+            _ => Err(EngineError::Invalid(
+                "a snapshot only runs SELECT statements".into(),
+            )),
+        }
+    }
+
+    /// How a `SELECT` would read its tables in this snapshot. See
+    /// [`Database::explain`].
+    pub fn explain(&self, sql: &str) -> Result<String, EngineError> {
+        self.view().explain(sql)
+    }
+}
+
+impl PageSource for Snapshot {
+    fn page_count(&self) -> u64 {
+        self.head.page_count
+    }
+
+    fn read_page(&self, number: u64, page: &mut Page) -> io::Result<()> {
+        if number >= self.head.page_count {
+            return Err(io::Error::new(
+                io::ErrorKind::InvalidInput,
+                "page number is outside the snapshot",
+            ));
+        }
+        self.store.read_page(number, self.ts, page, |out| {
+            let mut file = self
+                .file
+                .lock()
+                .unwrap_or_else(|poison| poison.into_inner());
+            file.seek(SeekFrom::Start(page_offset(number)?))?;
+            file.read_exact(out)
+        })
+    }
+}
+
+impl Drop for Snapshot {
+    fn drop(&mut self) {
+        self.store.end(self.ts);
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::types::Value;
+    use std::sync::atomic::{AtomicUsize, Ordering};
+
+    struct TempDir(PathBuf);
+
+    impl TempDir {
+        fn new() -> Self {
+            static NEXT: AtomicUsize = AtomicUsize::new(0);
+            let id = NEXT.fetch_add(1, Ordering::Relaxed);
+            let path =
+                std::env::temp_dir().join(format!("bedrock-mvcc-{}-{id}", std::process::id()));
+            let _ = std::fs::remove_dir_all(&path);
+            std::fs::create_dir(&path).unwrap();
+            Self(path)
+        }
+
+        fn db(&self) -> PathBuf {
+            self.0.join("test.db")
+        }
+    }
+
+    impl Drop for TempDir {
+        fn drop(&mut self) {
+            let _ = std::fs::remove_dir_all(&self.0);
+        }
+    }
+
+    #[test]
+    fn snapshots_read_what_the_file_holds_and_reject_writes() {
+        let temp = TempDir::new();
+        let mut plain = Database::create(temp.db()).unwrap();
+        plain
+            .execute_sql(
+                "CREATE TABLE t (id INTEGER, name TEXT); INSERT INTO t VALUES (1, 'a'), (2, 'b')",
+            )
+            .unwrap();
+        drop(plain);
+        let db = MvccDatabase::open(temp.db()).unwrap();
+        let snapshot = db.snapshot().unwrap();
+        assert_eq!(snapshot.timestamp(), 0);
+        assert!(snapshot.catalog().table("t").is_some());
+        let rows = snapshot
+            .query("SELECT name FROM t WHERE id = 2")
+            .unwrap()
+            .rows;
+        assert_eq!(rows, vec![vec![Value::Text("b".into())]]);
+        assert_eq!(snapshot.explain("SELECT * FROM t").unwrap(), "SCAN t");
+        assert!(matches!(
+            snapshot.query("DELETE FROM t"),
+            Err(EngineError::Invalid(_))
+        ));
+        assert_eq!(db.open_snapshots(), 1);
+        drop(snapshot);
+        assert_eq!(db.open_snapshots(), 0);
+        assert_eq!(db.query("SELECT * FROM t").unwrap().rows.len(), 2);
+        let held = db.snapshot().unwrap();
+        let db = *db.into_inner().err().expect("a snapshot is open");
+        drop(held);
+        let mut plain = db.into_inner().ok().expect("no snapshot is open");
+        plain.execute_sql("INSERT INTO t VALUES (3, 'c')").unwrap();
+    }
 
     fn head(page_count: u64) -> Head {
         Head {
