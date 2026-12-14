@@ -10,6 +10,9 @@ use std::collections::BTreeMap;
 use super::record::Record;
 use super::{HardState, LogEntry, RaftLogError, Result, Snapshot};
 
+/// Most entries one rebuilt `Append` record carries, so no record gets huge.
+const APPEND_CHUNK: usize = 1024;
+
 #[derive(Debug, Default, PartialEq, Eq)]
 pub(crate) struct State {
     hard_state: HardState,
@@ -58,7 +61,6 @@ impl State {
     }
 
     /// The shortest list of records that rebuilds this state from nothing.
-    #[allow(dead_code)]
     pub fn records(&self) -> Vec<Record> {
         let mut records = Vec::new();
         if self.hard_state != HardState::default() {
@@ -67,8 +69,8 @@ impl State {
         if let Some(snapshot) = &self.snapshot {
             records.push(Record::Snapshot(snapshot.clone()));
         }
-        if !self.log.is_empty() {
-            records.push(Record::Append(self.log.clone()));
+        for chunk in self.log.chunks(APPEND_CHUNK) {
+            records.push(Record::Append(chunk.to_vec()));
         }
         if !self.kv.is_empty() {
             records.push(Record::KvReplace(self.kv_pairs()));

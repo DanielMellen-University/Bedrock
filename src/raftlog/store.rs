@@ -29,7 +29,6 @@ pub enum Durability {
 /// replays the journal, so a call that returned is never lost and a call cut
 /// short by a crash is never half applied.
 pub struct RaftStore<M: Medium = FileMedium> {
-    #[allow(dead_code)]
     medium: M,
     io: M::Io,
     /// Byte length of the journal, header included.
@@ -122,6 +121,27 @@ impl<M: Medium> RaftStore<M> {
     /// Byte length of the journal, header included.
     pub fn journal_len(&self) -> u64 {
         self.end
+    }
+
+    /// Rewrites the journal as the shortest list of records that rebuilds
+    /// the current state, dropping everything superseded: old terms and
+    /// votes, truncated entries, compacted entries and overwritten keys.
+    ///
+    /// The new journal replaces the old one in one step, so a crash leaves
+    /// one or the other. If the replacement fails the store keeps working on
+    /// the old journal.
+    pub fn compact(&mut self) -> Result<()> {
+        let mut bytes = frame::header().to_vec();
+        for record in self.state.records() {
+            bytes.extend_from_slice(&frame::encode_frame(&record.encode())?);
+        }
+        let io = self
+            .medium
+            .replace_journal(&bytes)
+            .map_err(io_error("replace the journal"))?;
+        self.io = io;
+        self.end = bytes.len() as u64;
+        Ok(())
     }
 
     /// Checks `record`, writes it to the journal and applies it.
@@ -393,6 +413,94 @@ mod tests {
         let before = medium.bytes();
         store.kv_delete(b"missing").unwrap();
         assert_eq!(medium.bytes(), before);
+    }
+
+    fn busy_store(medium: &MemMedium) -> RaftStore<MemMedium> {
+        let mut store = open(medium);
+        store
+            .save_hard_state(HardState {
+                term: 1,
+                voted_for: None,
+            })
+            .unwrap();
+        store
+            .save_hard_state(HardState {
+                term: 2,
+                voted_for: Some(3),
+            })
+            .unwrap();
+        store.append(&run(1, 6, 1)).unwrap();
+        store.truncate_from(5).unwrap();
+        store.append(&run(5, 8, 2)).unwrap();
+        for round in 0..20u8 {
+            store.kv_put(b"counter", &[round]).unwrap();
+        }
+        store.kv_put(b"gone", b"x").unwrap();
+        store.kv_delete(b"gone").unwrap();
+        store
+    }
+
+    #[test]
+    fn compaction_shrinks_the_journal_and_keeps_every_answer() {
+        let medium = MemMedium::new();
+        let mut store = busy_store(&medium);
+        store.save_snapshot(snap(3, 1, vec![1, 2])).unwrap();
+        let before = store.journal_len();
+        let log = store.entries(4, 9).unwrap();
+        store.compact().unwrap();
+        assert!(
+            store.journal_len() < before,
+            "{} !< {before}",
+            store.journal_len()
+        );
+        assert_eq!(store.journal_len(), medium.bytes().len() as u64);
+        assert_eq!(store.entries(4, 9).unwrap(), log);
+        drop(store);
+        let store = open(&medium);
+        assert_eq!(
+            store.hard_state(),
+            HardState {
+                term: 2,
+                voted_for: Some(3)
+            }
+        );
+        assert_eq!(store.entries(4, 9).unwrap(), log);
+        assert_eq!(store.snapshot(), Some(snap(3, 1, vec![1, 2])));
+        assert_eq!(store.kv_pairs(), [(b"counter".to_vec(), vec![19])]);
+    }
+
+    #[test]
+    fn a_compacted_store_keeps_accepting_writes() {
+        let medium = MemMedium::new();
+        let mut store = busy_store(&medium);
+        store.compact().unwrap();
+        store.append(&run(9, 9, 2)).unwrap();
+        store.kv_put(b"after", b"1").unwrap();
+        drop(store);
+        let store = open(&medium);
+        assert_eq!(store.last_index(), 9);
+        assert_eq!(store.kv_get(b"after"), Some(b"1".to_vec()));
+    }
+
+    #[test]
+    fn a_failed_replacement_keeps_the_old_journal_in_use() {
+        let medium = MemMedium::new();
+        let mut store = busy_store(&medium);
+        let before = medium.bytes();
+        medium.set_fail_replace(true);
+        assert!(matches!(store.compact(), Err(RaftLogError::Io { .. })));
+        assert_eq!(medium.bytes(), before);
+        medium.set_fail_replace(false);
+        store.append(&run(9, 9, 2)).unwrap();
+        assert_eq!(open(&medium).last_index(), 9);
+    }
+
+    #[test]
+    fn an_empty_store_compacts_to_just_the_header() {
+        let medium = MemMedium::new();
+        let mut store = open(&medium);
+        store.compact().unwrap();
+        assert_eq!(store.journal_len(), HEADER_LEN as u64);
     }
 
     #[test]
