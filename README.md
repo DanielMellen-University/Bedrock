@@ -1,18 +1,32 @@
 # Bedrock
 
-**Status: in development.**
+**Version 1.0.0.**
 
-Bedrock is a small relational database written in Rust that you link into a program, the way SQLite works, plus a command-line shell for typing SQL. Data lives in one file on disk, stored in fixed 4 KiB pages with a B-tree for indexes and a write-ahead log for crash recovery. Bedrock uses only the Rust standard library and has no dependencies. It will also become the storage layer for [Ballot](https://github.com/DanielMellen-University/Ballot), a Raft key-value store.
+Bedrock is a small relational database written in Rust that you link into a program, the way SQLite works, plus a command-line shell for typing SQL. Data lives in one file on disk, stored in fixed 4 KiB pages with a B-tree for indexes. It includes a write-ahead log and crash recovery as a lower level API; SQL writes do not go through the log yet (see [Known limits](#known-limits)). Bedrock uses only the Rust standard library and has no dependencies. It will also become the storage layer for [Ballot](https://github.com/DanielMellen-University/Ballot), a Raft key-value store.
 
 - [Quick start](#quick-start) builds the shell and runs a first session.
 - [Benchmarks](#benchmarks) has insert and lookup numbers.
 - [DESIGN.md](DESIGN.md) explains the locked decisions and how the pieces fit together.
 - [ROADMAP.md](ROADMAP.md) lists the milestones.
 - [BACKLOG.md](BACKLOG.md) is the ranked list of features to build.
+- [CHANGELOG.md](CHANGELOG.md) lists what changed in each version.
+
+## Features
+
+- One database file made of fixed 4 KiB pages, with a buffer pool that caches pages in memory.
+- B-tree for secondary indexes, with lookup, range scans, insert, delete and rebalancing.
+- Write-ahead log, crash recovery and checkpoints as a lower level API (see [Known limits](#known-limits)).
+- SQL: CREATE and DROP TABLE, INSERT, SELECT with WHERE, UPDATE and DELETE, with INTEGER, REAL, TEXT and BLOB columns and PRIMARY KEY, UNIQUE and NOT NULL checks.
+- Secondary and UNIQUE indexes, with index lookups for WHERE conditions and EXPLAIN.
+- INNER, LEFT and CROSS JOIN, aggregates with GROUP BY and HAVING, ORDER BY, LIMIT and OFFSET.
+- Command-line shell with .tables, .schema, .timer and CSV import.
+- One writer and many readers from several threads, and snapshot reads (MVCC) where a reader keeps its snapshot while the writer commits newer rows.
+- Raft storage layer for [Ballot](https://github.com/DanielMellen-University/Ballot).
+- Only the Rust standard library, no crates.
 
 ## Quick start
 
-You need Git and a recent stable Rust toolchain (edition 2024, so Rust 1.85 or newer). If you do not have Rust, install it from [rustup.rs](https://rustup.rs).
+You need Git and a recent stable Rust toolchain (Rust 1.87 or newer; it uses `is_multiple_of`, which is stable since 1.87). If you do not have Rust, install it from [rustup.rs](https://rustup.rs).
 
 Clone and build:
 
@@ -86,7 +100,7 @@ cargo test
 
 ## Use it from Rust
 
-Add Bedrock as a path or Git dependency in your `Cargo.toml`:
+Add Bedrock as a Git or path dependency in your `Cargo.toml`. It is not on crates.io:
 
 ```toml
 [dependencies]
@@ -623,6 +637,25 @@ prefix and rewrites the journal so it shrinks. `tests/ballot_storage.rs` runs
 [Ballot](https://github.com/DanielMellen-University/Ballot)'s storage tests
 against it, plus crash cases at every byte of a record and a random comparison
 with a reference store. The full list of guarantees is in the module docs.
+
+## Known limits
+
+- **SQL is not routed through the write-ahead log.** SQL statements and
+  catalog changes write straight to the database file and sync before they
+  return. A crash in the middle of a statement can leave it partly applied.
+  The log, crash recovery and checkpoints work on their own API and are
+  covered by tests, but the SQL engine does not use them yet.
+- **One writer at a time.** Snapshot reads remove the wait between readers
+  and the writer, not between two writers.
+- **MVCC versions live in memory.** Old page versions are kept in memory, so
+  a snapshot held open across many writes costs memory in proportion to the
+  pages those writes changed. Snapshots and versions do not survive a restart.
+- **The Raft storage layer keeps the whole log in memory**, and it takes no
+  file lock, so one process should own a store directory at a time.
+- **No file lock on the database.** Open a database file from one process at
+  a time.
+- Tables keep their rows in page chains rather than in the B-tree, freed
+  pages are not reused, and SELECT DISTINCT is not supported yet.
 
 ## License
 

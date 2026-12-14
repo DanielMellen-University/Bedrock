@@ -21,3 +21,5 @@ jobs:
         run: cargo +stable clippy --all-targets -- -D warnings
       - name: Test
         run: cargo +stable test
+      - name: Build docs
+        run: RUSTDOCFLAGS=-Dwarnings cargo +stable doc --no-deps

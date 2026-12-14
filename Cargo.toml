@@ -1,8 +1,14 @@
 [package]
 name = "bedrock"
-version = "0.1.0"
+version = "1.0.0"
 edition = "2024"
 description = "An embedded relational database engine in Rust with a B-tree, a write-ahead log and a small SQL shell"
 license = "MIT"
+repository = "https://github.com/DanielMellen-University/Bedrock"
+readme = "README.md"
+keywords = ["database", "sql", "embedded", "btree", "storage"]
+categories = ["database-implementations", "database"]
+rust-version = "1.87"
+include = ["src/**", "examples/**", "tests/**", "README.md", "LICENSE", "CHANGELOG.md", "DESIGN.md", "ROADMAP.md", "BACKLOG.md", "Cargo.toml", "Cargo.lock"]
 
 [dependencies]
