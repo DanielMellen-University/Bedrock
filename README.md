@@ -638,6 +638,25 @@ prefix and rewrites the journal so it shrinks. `tests/ballot_storage.rs` runs
 against it, plus crash cases at every byte of a record and a random comparison
 with a reference store. The full list of guarantees is in the module docs.
 
+## Known limits
+
+- **SQL is not routed through the write-ahead log.** SQL statements and
+  catalog changes write straight to the database file and sync before they
+  return. A crash in the middle of a statement can leave it partly applied.
+  The log, crash recovery and checkpoints work on their own API and are
+  covered by tests, but the SQL engine does not use them yet.
+- **One writer at a time.** Snapshot reads remove the wait between readers
+  and the writer, not between two writers.
+- **MVCC versions live in memory.** Old page versions are kept in memory, so
+  a snapshot held open across many writes costs memory in proportion to the
+  pages those writes changed. Snapshots and versions do not survive a restart.
+- **The Raft storage layer keeps the whole log in memory**, and it takes no
+  file lock, so one process should own a store directory at a time.
+- **No file lock on the database.** Open a database file from one process at
+  a time.
+- Tables keep their rows in page chains rather than in the B-tree, freed
+  pages are not reused, and SELECT DISTINCT is not supported yet.
+
 ## License
 
 MIT
