@@ -204,6 +204,14 @@ impl<M: Medium> RaftStore<M> {
         self.commit(Record::Append(entries.to_vec()))
     }
 
+    /// Saves a snapshot and drops the log entries it covers. If the log has
+    /// the snapshot's last entry with the same term, the entries after it
+    /// stay. Otherwise the log no longer agrees with the snapshot and is
+    /// cleared. A snapshot must reach past the one already saved.
+    pub fn save_snapshot(&mut self, snapshot: Snapshot) -> Result<()> {
+        self.commit(Record::Snapshot(snapshot))
+    }
+
     /// Removes the entry at `index` and everything after it. A follower does
     /// this when its log disagrees with the leader's. Entries inside the
     /// snapshot can't be removed. Truncating just past the end does nothing.
@@ -286,6 +294,48 @@ mod tests {
             store.truncate_from(0),
             Err(RaftLogError::Compacted { index: 0 })
         );
+    }
+
+    fn snap(last_index: u64, last_term: u64, members: Vec<u64>) -> Snapshot {
+        Snapshot {
+            meta: super::super::SnapshotMeta {
+                last_index,
+                last_term,
+            },
+            data: format!("state at {last_index}").into_bytes(),
+            members,
+        }
+    }
+
+    #[test]
+    fn a_snapshot_and_the_entries_after_it_survive_a_reopen() {
+        let medium = MemMedium::new();
+        let mut store = open(&medium);
+        store.append(&run(1, 5, 1)).unwrap();
+        store.save_snapshot(snap(3, 1, vec![1, 2, 4])).unwrap();
+        store.append(&run(6, 6, 2)).unwrap();
+        drop(store);
+        let mut store = open(&medium);
+        assert_eq!(store.snapshot(), Some(snap(3, 1, vec![1, 2, 4])));
+        assert_eq!((store.first_index(), store.last_index()), (4, 6));
+        assert_eq!(store.term_at(3), Ok(1));
+        assert_eq!(store.term_at(2), Err(RaftLogError::Compacted { index: 2 }));
+        store.truncate_from(4).unwrap();
+        assert_eq!(open(&medium).last_index(), 3);
+    }
+
+    #[test]
+    fn a_stale_snapshot_is_rejected_without_writing() {
+        let medium = MemMedium::new();
+        let mut store = open(&medium);
+        store.append(&run(1, 5, 1)).unwrap();
+        store.save_snapshot(snap(4, 1, vec![])).unwrap();
+        let before = medium.bytes();
+        assert_eq!(
+            store.save_snapshot(snap(4, 1, vec![])),
+            Err(RaftLogError::StaleSnapshot { have: 4, got: 4 })
+        );
+        assert_eq!(medium.bytes(), before);
     }
 
     #[test]
