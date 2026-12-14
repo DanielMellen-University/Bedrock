@@ -20,7 +20,7 @@ use std::{
     fs::File,
     io::{self, Read, Seek, SeekFrom},
     path::{Path, PathBuf},
-    sync::{Arc, Mutex, RwLock, RwLockReadGuard, RwLockWriteGuard},
+    sync::{Arc, Mutex, MutexGuard, RwLock, RwLockReadGuard, RwLockWriteGuard},
 };
 
 use crate::{
@@ -296,6 +296,28 @@ impl MvccDatabase {
         })
     }
 
+    /// Start the write transaction, waiting for the one before it to end.
+    /// Snapshots never wait for it and never see its changes before
+    /// [`WriteTransaction::commit`].
+    pub fn begin_write(&self) -> WriteTransaction<'_> {
+        let db = self
+            .writer
+            .lock()
+            .unwrap_or_else(|poison| poison.into_inner());
+        WriteTransaction {
+            db,
+            store: &self.store,
+        }
+    }
+
+    /// Run SQL text in one write transaction and commit it.
+    pub fn execute_sql(&self, sql: &str) -> Result<Vec<ExecResult>, EngineError> {
+        let mut tx = self.begin_write();
+        let results = tx.execute_sql(sql)?;
+        tx.commit();
+        Ok(results)
+    }
+
     /// Run one `SELECT` on a fresh snapshot of the last commit.
     pub fn query(&self, sql: &str) -> Result<QueryResult, EngineError> {
         self.snapshot()?.query(sql)
@@ -329,6 +351,42 @@ impl MvccDatabase {
             .unwrap_or_else(|poison| poison.into_inner());
         db.pager_mut().set_versions(None);
         Ok(db)
+    }
+}
+
+/// The one open write. Its statements change the file as they run, and
+/// snapshots keep reading the saved images of every page it touched until
+/// [`WriteTransaction::commit`] publishes them all at once. Dropping it
+/// commits too.
+pub struct WriteTransaction<'a> {
+    db: MutexGuard<'a, Database>,
+    store: &'a VersionStore,
+}
+
+impl WriteTransaction<'_> {
+    /// Run SQL text holding one or more statements. The first error stops
+    /// the rest; statements before it stay part of the transaction.
+    pub fn execute_sql(&mut self, sql: &str) -> Result<Vec<ExecResult>, EngineError> {
+        self.db.execute_sql(sql)
+    }
+
+    /// Run one parsed statement.
+    pub fn execute(&mut self, statement: &Statement) -> Result<ExecResult, EngineError> {
+        self.db.execute(statement)
+    }
+
+    /// Run a `SELECT` that sees this transaction's own changes.
+    pub fn query(&self, sql: &str) -> Result<QueryResult, EngineError> {
+        self.db.query(sql)
+    }
+
+    /// Publish every change: snapshots taken from now on see them. Returns
+    /// the commit's timestamp.
+    pub fn commit(self) -> Timestamp {
+        self.store.commit(Head {
+            catalog: self.db.catalog().clone(),
+            page_count: self.db.pager().page_count(),
+        })
     }
 }
 
@@ -486,6 +544,41 @@ mod tests {
             catalog: Catalog::new(),
             page_count,
         }
+    }
+
+    fn names(rows: &QueryResult) -> Vec<String> {
+        rows.rows
+            .iter()
+            .map(|row| match &row[0] {
+                Value::Text(text) => text.clone(),
+                other => format!("{other:?}"),
+            })
+            .collect()
+    }
+
+    #[test]
+    fn a_snapshot_keeps_its_rows_while_the_writer_commits() {
+        let temp = TempDir::new();
+        let db = MvccDatabase::create(temp.db()).unwrap();
+        db.execute_sql("CREATE TABLE t (id INTEGER, name TEXT)")
+            .unwrap();
+        db.execute_sql("INSERT INTO t VALUES (1, 'a'), (2, 'b'), (3, 'c')")
+            .unwrap();
+        let old = db.snapshot().unwrap();
+        let sql = "SELECT name FROM t ORDER BY id";
+        db.execute_sql("UPDATE t SET name = 'B' WHERE id = 2; DELETE FROM t WHERE id = 3")
+            .unwrap();
+        let mut tx = db.begin_write();
+        tx.execute_sql("INSERT INTO t VALUES (4, 'd')").unwrap();
+        assert_eq!(names(&tx.query(sql).unwrap()), ["a", "B", "d"]);
+        assert_eq!(names(&db.query(sql).unwrap()), ["a", "B"]);
+        let ts = tx.commit();
+        assert_eq!(ts, db.committed());
+        assert_eq!(names(&old.query(sql).unwrap()), ["a", "b", "c"]);
+        assert_eq!(names(&db.query(sql).unwrap()), ["a", "B", "d"]);
+        assert!(db.saved_versions() > 0);
+        drop(old);
+        assert_eq!(db.saved_versions(), 0);
     }
 
     #[test]
