@@ -416,3 +416,37 @@ fn collection_never_drops_a_version_an_open_snapshot_reads() {
         assert_eq!(db.saved_versions(), 0, "seed {seed}");
     }
 }
+
+#[test]
+fn table_changes_after_a_snapshot_are_invisible_to_it() {
+    let temp = TempDir::new();
+    let db = accounts(&temp);
+    let reader = db.snapshot().unwrap();
+    db.execute_sql(
+        "CREATE TABLE later (x INTEGER); INSERT INTO later VALUES (1); DROP TABLE accounts",
+    )
+    .unwrap();
+    assert_eq!(
+        read(&reader, "SELECT COUNT(*) FROM accounts"),
+        vec![vec![int(3)]]
+    );
+    assert!(reader.query("SELECT * FROM later").is_err());
+    let fresh = db.snapshot().unwrap();
+    assert!(fresh.query("SELECT * FROM accounts").is_err());
+    assert_eq!(read(&fresh, "SELECT x FROM later"), vec![vec![int(1)]]);
+}
+
+#[test]
+fn snapshots_move_between_threads() {
+    fn shareable<T: Send + Sync + 'static>() {}
+    shareable::<MvccDatabase>();
+    shareable::<Snapshot>();
+    let temp = TempDir::new();
+    let db = accounts(&temp);
+    let snapshot = db.snapshot().unwrap();
+    db.execute_sql("DELETE FROM accounts").unwrap();
+    let count = thread::spawn(move || read(&snapshot, "SELECT COUNT(*) FROM accounts"))
+        .join()
+        .unwrap();
+    assert_eq!(count, vec![vec![int(3)]]);
+}
