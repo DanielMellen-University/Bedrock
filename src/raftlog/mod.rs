@@ -8,6 +8,8 @@
 #[allow(dead_code)]
 mod codec;
 mod error;
+#[allow(dead_code)]
+mod record;
 mod types;
 
 pub use error::{RaftLogError, Result};
