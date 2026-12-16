@@ -54,6 +54,9 @@ SQL text, to tokens (lexer), to a syntax tree (parser), to the engine, which use
 
 ## Main risks
 
-- Crash recovery is the hardest part, and bugs hide until a crash happens. The random crash test in backlog item 7 needs to exist before recovery is called done.
-- Joins plus aggregates make the query engine about twice as big. Keep them to simple plans first.
-- Scope creep toward full SQL. Stick to the locked list.
+## Known limits
+
+- SQL statements and catalog changes are not routed through the write-ahead log, so a crash in the middle of a statement can leave it partly applied.
+- Writes go one at a time. MVCC removes the wait between readers and the writer, not between two writers.
+- MVCC keeps old page versions in memory, and snapshots do not survive a restart.
+- Tables keep rows in page chains, freed pages are not reused, and SELECT DISTINCT is not supported.
