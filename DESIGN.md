@@ -52,8 +52,6 @@ SQL text, to tokens (lexer), to a syntax tree (parser), to the engine, which use
 - What one writer and many readers allows, and what MVCC adds: readers that never wait and keep their snapshot.
 - How a SQL string goes from text to a syntax tree to reading B-tree pages.
 
-## Main risks
-
 ## Known limits
 
 - SQL statements and catalog changes are not routed through the write-ahead log, so a crash in the middle of a statement can leave it partly applied.
