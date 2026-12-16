@@ -385,8 +385,7 @@ Expressions support `=`, `!=`, `<`, `<=`, `>`, `>=`, `AND`, `OR`,
 `NOT`, `IS [NOT] NULL`, `IN`, `BETWEEN`, `LIKE`, `||`, unary minus and
 `+ - * / %`. Comparisons with `NULL` are unknown, and `WHERE` keeps only rows
 whose condition is true. Integer math fails on overflow, and division by zero
-gives `NULL`. `SELECT DISTINCT` parses but returns a "not supported yet" error
-for now.
+gives `NULL`. `SELECT DISTINCT` parses but returns a "not supported yet" error.
 
 `ORDER BY` sorts by one or more terms, each `ASC` (the default) or `DESC`. A
 term can be a column, an expression, a select-list alias or the 1-based
