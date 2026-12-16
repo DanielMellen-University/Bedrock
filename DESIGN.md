@@ -37,7 +37,7 @@ From the bottom up:
 
 ## How a query runs
 
-SQL text, to tokens (lexer), to a syntax tree (parser), to a plan that uses the catalog, to reading and writing B-tree pages through the buffer pool, with every change logged first.
+SQL text, to tokens (lexer), to a syntax tree (parser), to the engine, which uses the catalog to find each table's page chain or index and reads and writes those pages. SQL changes are written straight to the file and synced, not logged.
 
 ## Dependencies
 
