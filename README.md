@@ -223,9 +223,9 @@ depth, empty leaves and leaf links. The tests compare thousands of inserts and
 deletes in random, sequential and reverse order, plus mixed workloads, against
 a `BTreeMap`, running `check` as they go.
 
-Not done yet: tables still keep their rows in page chains instead of the
-tree, freed pages are not reused, and tree writes do not go through the log.
-Secondary indexes do use the tree (see below).
+Tables keep their rows in page chains instead of the tree, freed pages are not
+reused, and tree writes do not go through the log. Secondary indexes do use
+the tree (see [Secondary indexes](#secondary-indexes)).
 
 ## Write-ahead log
 
