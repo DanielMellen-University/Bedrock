@@ -1,6 +1,6 @@
 # Bedrock backlog
 
-Items are ranked from highest priority. Agents claim the lowest-numbered open item, one item per PR. Each PR is made of small working commits and is merged with a normal merge, never a squash.
+Items are ranked from highest priority. All 20 items are done and version 1.0.0 is released.
 
 1. **Repo setup and design doc (done).** Cargo project, CI (fmt, Clippy, tests) and this plain-English design doc. Done when CI is green on an empty library and the design doc explains pages, the B-tree and the log.
 2. **Database file and pager (done).** Fixed 4 KiB pages, file header, read and write page by number. Done when a test writes pages, reopens the file and reads back the same bytes.

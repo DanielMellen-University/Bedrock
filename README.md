@@ -2,13 +2,13 @@
 
 **Version 1.0.0.**
 
-Bedrock is a small relational database written in Rust that you link into a program, the way SQLite works, plus a command-line shell for typing SQL. Data lives in one file on disk, stored in fixed 4 KiB pages with a B-tree for indexes. It includes a write-ahead log and crash recovery as a lower level API; SQL writes do not go through the log yet (see [Known limits](#known-limits)). Bedrock uses only the Rust standard library and has no dependencies. It will also become the storage layer for [Ballot](https://github.com/DanielMellen-University/Ballot), a Raft key-value store.
+Bedrock is a small relational database written in Rust that you link into a program, the way SQLite works, plus a command-line shell for typing SQL. Data lives in one file on disk, stored in fixed 4 KiB pages with a B-tree for indexes. It includes a write-ahead log and crash recovery as a lower level API; SQL writes do not go through the log yet (see [Known limits](#known-limits)). Bedrock uses only the Rust standard library and has no dependencies. [Ballot](https://github.com/DanielMellen-University/Ballot), a Raft key-value store, can use Bedrock as its storage backend through its optional `bedrock` feature.
 
 - [Quick start](#quick-start) builds the shell and runs a first session.
 - [Benchmarks](#benchmarks) has insert and lookup numbers.
-- [DESIGN.md](DESIGN.md) explains the locked decisions and how the pieces fit together.
-- [ROADMAP.md](ROADMAP.md) lists the milestones.
-- [BACKLOG.md](BACKLOG.md) is the ranked list of features to build.
+- [DESIGN.md](DESIGN.md) explains the design decisions and how the pieces fit together.
+- [ROADMAP.md](ROADMAP.md) lists the milestones, all done.
+- [BACKLOG.md](BACKLOG.md) is the ranked list of features, all done.
 - [CHANGELOG.md](CHANGELOG.md) lists what changed in each version.
 
 ## Features
@@ -21,7 +21,7 @@ Bedrock is a small relational database written in Rust that you link into a prog
 - INNER, LEFT and CROSS JOIN, aggregates with GROUP BY and HAVING, ORDER BY, LIMIT and OFFSET.
 - Command-line shell with .tables, .schema, .timer and CSV import.
 - One writer and many readers from several threads, and snapshot reads (MVCC) where a reader keeps its snapshot while the writer commits newer rows.
-- Raft storage layer for [Ballot](https://github.com/DanielMellen-University/Ballot).
+- Raft storage layer in `bedrock::raftlog` that [Ballot](https://github.com/DanielMellen-University/Ballot) can use as its storage backend.
 - Only the Rust standard library, no crates.
 
 ## Quick start
@@ -100,7 +100,7 @@ cargo test
 
 ## Use it from Rust
 
-Add Bedrock as a Git or path dependency in your `Cargo.toml`. It is not on crates.io:
+Add Bedrock as a Git dependency from its repository, or as a path dependency on a local clone, in your `Cargo.toml`:
 
 ```toml
 [dependencies]
@@ -165,8 +165,8 @@ a little-endian `u32` page size, and reserved zero bytes. Data page zero
 follows the header. `append_page` allocates a page, `read_page` and
 `write_page` address existing pages, and `sync` flushes the underlying file.
 
-Use a single pager per file for now. The pager itself does not cache or log. There is no locking yet. A failed write may leave
-partial data on disk, which the log and crash recovery repair. The pager does not execute SQL.
+Use a single pager per file. The pager itself does not cache, log or lock. A failed write may leave
+partial data on disk, which the log and crash recovery repair.
 
 ## Buffer pool
 
@@ -177,7 +177,7 @@ reached, with write-back first if it was dirty. `append_page` writes through
 without occupying a frame or evicting any cached data.
 
 Call `flush()` to write dirty pages and sync the file before closing; dropping
-the pool does not flush. The pool does not write to the log yet, and there is no concurrency yet.
+the pool does not flush. The pool does not write to the log.
 Use only one pager or pool per file.
 
 ## B-tree
@@ -223,16 +223,16 @@ depth, empty leaves and leaf links. The tests compare thousands of inserts and
 deletes in random, sequential and reverse order, plus mixed workloads, against
 a `BTreeMap`, running `check` as they go.
 
-Not done yet: tables still keep their rows in page chains instead of the
-tree, freed pages are not reused, and tree writes do not go through the log.
-Secondary indexes do use the tree (see below).
+Tables keep their rows in page chains instead of the tree, freed pages are not
+reused, and tree writes do not go through the log. Secondary indexes do use
+the tree (see [Secondary indexes](#secondary-indexes)).
 
 ## Write-ahead log
 
 Before a changed page goes to the database file, a record of the change is
 appended to a separate log file and synced to disk. If the program dies
 between the two steps, the log still says what was about to happen, which is
-what crash recovery will use later.
+what crash recovery uses.
 
 The invariant: **a page is never written to the database until the log
 record that describes it is durable.** `bedrock::wal::WalPager` wraps a
@@ -256,7 +256,8 @@ Log file format, all integers little-endian:
 final record is a write that never finished, so it is dropped and the log is
 trimmed to the last whole record. Damage anywhere earlier is an error.
 
-Not done yet: the buffer pool does not route its writes through `WalPager`.
+The buffer pool does not route its writes through `WalPager`, and the SQL engine
+does not use the log (see [Known limits](#known-limits)).
 
 ## Crash recovery
 
@@ -359,7 +360,7 @@ write-ahead log yet.
 
 `bedrock::engine::Database` opens a database file and runs SQL against it.
 `CREATE TABLE`, `DROP TABLE`, `CREATE INDEX`, `DROP INDEX`, `INSERT`,
-`SELECT ... WHERE`, `UPDATE` and `DELETE` work today. `SELECT` can sort and cut its rows with `ORDER BY`,
+`SELECT ... WHERE`, `UPDATE` and `DELETE` are supported. `SELECT` can sort and cut its rows with `ORDER BY`,
 `LIMIT` and `OFFSET`, fold them with `COUNT`, `SUM`, `AVG`, `MIN`, `MAX`
 and `GROUP BY`, and join tables with `INNER JOIN` and `LEFT JOIN`.
 
@@ -384,8 +385,7 @@ Expressions support `=`, `!=`, `<`, `<=`, `>`, `>=`, `AND`, `OR`,
 `NOT`, `IS [NOT] NULL`, `IN`, `BETWEEN`, `LIKE`, `||`, unary minus and
 `+ - * / %`. Comparisons with `NULL` are unknown, and `WHERE` keeps only rows
 whose condition is true. Integer math fails on overflow, and division by zero
-gives `NULL`. `SELECT DISTINCT` parses but returns a "not supported yet" error
-for now.
+gives `NULL`. `SELECT DISTINCT` parses but returns a "not supported yet" error.
 
 `ORDER BY` sorts by one or more terms, each `ASC` (the default) or `DESC`. A
 term can be a column, an expression, a select-list alias or the 1-based
@@ -468,8 +468,7 @@ SEARCH customers AS c USING INDEX customers_city (city = ?)
 LEFT JOIN SCAN orders AS o
 ```
 
-Statements do not go through the write-ahead log yet, and a dropped table's
-pages are not reused.
+A dropped table's pages are not reused.
 
 The `bedrock` binary is an interactive shell on one file, which it creates if
 needed:

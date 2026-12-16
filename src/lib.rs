@@ -2,7 +2,9 @@
 //!
 //! Open a file with [`engine::Database`] and run SQL with
 //! [`engine::Database::execute_sql`]. The `bedrock` binary is a shell on top of
-//! it. See `DESIGN.md`, `ROADMAP.md` and `BACKLOG.md` for the plan.
+//! it. Snapshot reads are in [`mvcc`], shared access from threads in [`shared`],
+//! and the Raft storage layer that Ballot can use in [`raftlog`]. See
+//! `DESIGN.md` and `ROADMAP.md` for the design and milestones.
 
 pub mod aggregate;
 pub mod ast;
