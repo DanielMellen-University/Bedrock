@@ -360,7 +360,7 @@ write-ahead log yet.
 
 `bedrock::engine::Database` opens a database file and runs SQL against it.
 `CREATE TABLE`, `DROP TABLE`, `CREATE INDEX`, `DROP INDEX`, `INSERT`,
-`SELECT ... WHERE`, `UPDATE` and `DELETE` work today. `SELECT` can sort and cut its rows with `ORDER BY`,
+`SELECT ... WHERE`, `UPDATE` and `DELETE` are supported. `SELECT` can sort and cut its rows with `ORDER BY`,
 `LIMIT` and `OFFSET`, fold them with `COUNT`, `SUM`, `AVG`, `MIN`, `MAX`
 and `GROUP BY`, and join tables with `INNER JOIN` and `LEFT JOIN`.
 
