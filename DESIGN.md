@@ -33,7 +33,7 @@ From the bottom up:
 7. **Executor.** Runs the statements: INSERT, SELECT with WHERE, aggregates with GROUP BY and HAVING, ORDER BY and LIMIT, UPDATE, DELETE and joins.
 8. **Concurrency.** A reader-writer lock lets many readers run together while writers go one at a time.
 9. **Snapshots (MVCC).** Readers can take a snapshot of the last commit and keep reading it while the writer commits newer rows. Every commit gets a timestamp. Before the writer overwrites a page the last commit could see, the old image is saved in memory with that timestamp. A snapshot reads each page as of its own timestamp, so table pages, index pages and the catalog are all consistent, and images no open snapshot can read are dropped. Versions are per page rather than per row, which keeps indexes correct without extra bookkeeping.
-10. **CLI shell.** An interactive prompt for typing SQL, with extras like `.tables`, `.schema`, timing and CSV import later.
+10. **CLI shell.** An interactive prompt for typing SQL, with extras like `.tables`, `.schema`, timing and CSV import.
 
 ## How a query runs
 
