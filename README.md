@@ -100,7 +100,7 @@ cargo test
 
 ## Use it from Rust
 
-Add Bedrock as a Git or path dependency in your `Cargo.toml`. It is not on crates.io:
+Add Bedrock as a Git dependency from its repository, or as a path dependency on a local clone, in your `Cargo.toml`:
 
 ```toml
 [dependencies]
