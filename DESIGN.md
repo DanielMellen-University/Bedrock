@@ -14,11 +14,11 @@ Data is stored on disk in fixed-size 4 KiB pages. Tables keep their rows in chai
 | --- | --- |
 | Language | Rust |
 | Shape | Embedded library plus a CLI shell |
-| Storage | B-tree pages on disk, write-ahead log, crash recovery |
+| Storage | Fixed 4 KiB pages on disk, B-tree secondary indexes, write-ahead log and crash recovery as a lower level API |
 | Concurrency | One writer, many readers, plus snapshot reads that never wait for the writer (MVCC). |
 | SQL | CREATE TABLE, INSERT, SELECT with WHERE, UPDATE, DELETE, indexes, joins, and aggregates (COUNT, SUM, AVG, MIN, MAX, GROUP BY) |
 
-These decisions only change if Daniel changes them. The order of backlog items can change.
+All backlog items are done.
 
 ## How it works
 
