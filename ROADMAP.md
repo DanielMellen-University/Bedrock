@@ -1,7 +1,5 @@
 # Bedrock roadmap
 
-Pace: as fast as possible while keeping quality checked.
-
 ## M1. Storage core (done)
 
 Design doc, database file format, pager, buffer pool, and B-tree lookup and insert.
@@ -26,7 +24,7 @@ Indexes, joins, aggregates, one writer with many readers, docs, v1.0.
 
 Done when join and GROUP BY queries give correct results while readers run alongside a writer.
 
-## Later. MVCC (done)
+## M5. MVCC (done)
 
 Snapshot reads through page versions, in `bedrock::mvcc`.
 
