@@ -21,7 +21,7 @@ Bedrock is a small relational database written in Rust that you link into a prog
 - INNER, LEFT and CROSS JOIN, aggregates with GROUP BY and HAVING, ORDER BY, LIMIT and OFFSET.
 - Command-line shell with .tables, .schema, .timer and CSV import.
 - One writer and many readers from several threads, and snapshot reads (MVCC) where a reader keeps its snapshot while the writer commits newer rows.
-- Raft storage layer for [Ballot](https://github.com/DanielMellen-University/Ballot).
+- Raft storage layer in `bedrock::raftlog` that [Ballot](https://github.com/DanielMellen-University/Ballot) can use as its storage backend.
 - Only the Rust standard library, no crates.
 
 ## Quick start
