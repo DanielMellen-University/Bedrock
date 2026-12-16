@@ -6,9 +6,9 @@ Bedrock is a small relational database written in Rust that you link into a prog
 
 - [Quick start](#quick-start) builds the shell and runs a first session.
 - [Benchmarks](#benchmarks) has insert and lookup numbers.
-- [DESIGN.md](DESIGN.md) explains the locked decisions and how the pieces fit together.
-- [ROADMAP.md](ROADMAP.md) lists the milestones.
-- [BACKLOG.md](BACKLOG.md) is the ranked list of features to build.
+- [DESIGN.md](DESIGN.md) explains the design decisions and how the pieces fit together.
+- [ROADMAP.md](ROADMAP.md) lists the milestones, all done.
+- [BACKLOG.md](BACKLOG.md) is the ranked list of features, all done.
 - [CHANGELOG.md](CHANGELOG.md) lists what changed in each version.
 
 ## Features
