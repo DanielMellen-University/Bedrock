@@ -6,7 +6,7 @@ This doc explains what Bedrock is, the decisions that are locked, and the ideas 
 
 Bedrock is a small relational database you can link into a program, the way SQLite works, plus a command-line shell for typing SQL. There is no server. A program opens a database file and runs SQL against it.
 
-Data is stored on disk in fixed-size pages arranged as a B-tree. Every change goes into a write-ahead log before it touches the main file, so if the program crashes or the power goes out, Bedrock replays the log on startup and nothing that was committed is lost.
+Data is stored on disk in fixed-size 4 KiB pages. Tables keep their rows in chains of pages, and secondary indexes are B-trees. The write-ahead log is a lower level API: changes made through it are logged before they touch the main file, so if the program crashes or the power goes out, recovery replays the log on startup and nothing that was committed is lost. SQL statements write straight to the database file and do not go through the log.
 
 ## Locked decisions
 
