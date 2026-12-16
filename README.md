@@ -165,8 +165,8 @@ a little-endian `u32` page size, and reserved zero bytes. Data page zero
 follows the header. `append_page` allocates a page, `read_page` and
 `write_page` address existing pages, and `sync` flushes the underlying file.
 
-Use a single pager per file for now. The pager itself does not cache or log. There is no locking yet. A failed write may leave
-partial data on disk, which the log and crash recovery repair. The pager does not execute SQL.
+Use a single pager per file. The pager itself does not cache, log or lock. A failed write may leave
+partial data on disk, which the log and crash recovery repair.
 
 ## Buffer pool
 
