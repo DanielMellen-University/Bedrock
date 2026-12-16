@@ -468,8 +468,7 @@ SEARCH customers AS c USING INDEX customers_city (city = ?)
 LEFT JOIN SCAN orders AS o
 ```
 
-Statements do not go through the write-ahead log yet, and a dropped table's
-pages are not reused.
+A dropped table's pages are not reused.
 
 The `bedrock` binary is an interactive shell on one file, which it creates if
 needed:
