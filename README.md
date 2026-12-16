@@ -256,7 +256,8 @@ Log file format, all integers little-endian:
 final record is a write that never finished, so it is dropped and the log is
 trimmed to the last whole record. Damage anywhere earlier is an error.
 
-Not done yet: the buffer pool does not route its writes through `WalPager`.
+The buffer pool does not route its writes through `WalPager`, and the SQL engine
+does not use the log (see [Known limits](#known-limits)).
 
 ## Crash recovery
 
