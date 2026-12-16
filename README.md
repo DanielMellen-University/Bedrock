@@ -177,7 +177,7 @@ reached, with write-back first if it was dirty. `append_page` writes through
 without occupying a frame or evicting any cached data.
 
 Call `flush()` to write dirty pages and sync the file before closing; dropping
-the pool does not flush. The pool does not write to the log yet, and there is no concurrency yet.
+the pool does not flush. The pool does not write to the log.
 Use only one pager or pool per file.
 
 ## B-tree
