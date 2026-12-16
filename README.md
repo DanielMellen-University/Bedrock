@@ -232,7 +232,7 @@ Secondary indexes do use the tree (see below).
 Before a changed page goes to the database file, a record of the change is
 appended to a separate log file and synced to disk. If the program dies
 between the two steps, the log still says what was about to happen, which is
-what crash recovery will use later.
+what crash recovery uses.
 
 The invariant: **a page is never written to the database until the log
 record that describes it is durable.** `bedrock::wal::WalPager` wraps a
