@@ -1,7 +1,7 @@
 //! SQL syntax tree: the statements and expressions the parser produces.
 //!
-//! This is only the tree. The executor (a later backlog item) walks it to
-//! read and write B-tree pages; the parser only has to build it faithfully.
+//! This is only the tree. The engine walks it to run statements; the parser only
+//! has to build it faithfully.
 
 /// A column type. Bedrock stores exactly these four types.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
