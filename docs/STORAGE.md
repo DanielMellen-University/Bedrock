@@ -135,3 +135,33 @@ expected to keep two transactions from changing one page at the same time.
 `tests/recovery.rs` includes a test that starts a child process, kills it at
 sixteen different points while it writes, and checks after each recovery that
 the database holds exactly the committed data.
+
+## Checkpoints
+
+Without checkpoints the log only grows. `WalPager::checkpoint` copies every
+logged change into the database file and trims the log back to its 32 byte
+header:
+
+1. The log is synced.
+2. The same redo and undo passes recovery uses run against the database
+   file: committed page images are written in log order, including ones that
+   were logged but never written, and aborted changes are rolled back.
+3. The database file is synced.
+4. The log is cut to its header and synced. New records start again at
+   LSN 1.
+
+A crash before step 4 leaves the whole log in place, so the next recovery
+repeats the work and ends with the same pages. After step 4 the database file
+alone holds every committed change. A checkpoint refuses to run while a
+transaction is active, since that transaction's undo images exist only in the
+log. `set_checkpoint_threshold(Some(bytes))` makes `commit` and `abort`
+checkpoint on their own once the log reaches that size and no transaction is
+active. `bedrock::recovery::checkpoint_files(db_path, wal_path)` recovers a
+pair of files and then checkpoints them.
+
+`tests/checkpoint.rs` fails a checkpoint at every page write, with the last
+write torn in half, and checks that recovery still gives exactly the committed
+data. It also runs commit, rollback and checkpoint cycles over a table tree
+and a secondary index tree, compares the file before and after each
+checkpoint, and deletes the log at the end to show the file holds all the
+data.
