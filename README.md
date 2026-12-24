@@ -151,19 +151,6 @@ Numbers below are from December 14, 2026 on a Linux x86_64 machine: 8 vCPUs (Int
 
 The index makes a lookup by id roughly 600 times faster than a full scan at this size, and the gap grows with the table because a scan reads every row. Inserts with the index are slower because each row also updates the index tree.
 
-## One writer, many readers
-
-`shared::SharedDatabase` wraps a database in a reader-writer lock for use
-from many threads at once (wrap it in an `Arc` to share it). `SELECT`s run
-under a read lock, so many readers run together; every other statement
-takes the write lock, so writes go one at a time and never overlap a read.
-A reader always sees whole statements, never a half-applied write.
-`query`, `execute` and `execute_sql` pick the lock per statement, and
-`read()` / `write()` hand out the guards directly. Page reads go through a
-shared reference, which is what makes concurrent readers possible. A
-threaded test runs eight readers during batched writes and checks no read
-is torn.
-
 ## Snapshot reads (MVCC)
 
 `mvcc::MvccDatabase` gives readers a snapshot of the last commit that never
@@ -245,6 +232,8 @@ against it, plus crash cases at every byte of a record and a random comparison
 with a reference store. The full list of guarantees is in the module docs.
 
 ## Further reading
+
+- [Concurrent access](docs/CONCURRENCY.md#one-writer-many-readers)
 
 - [SQL and shell reference](docs/SQL.md#catalog-and-types)
 
