@@ -8,12 +8,7 @@ The project is small enough to follow a query from SQL text to the 4 KiB pages i
 
 **Durability boundary:** SQL writes are synced to the database file, but they do not go through the write-ahead log. Crash recovery and checkpoints are available to callers of the separate page API. See [known limits](#known-limits).
 
-- [Quick start](#quick-start) builds the shell and runs a first session.
-- [Benchmarks](docs/BENCHMARKS.md#benchmarks) has insert and lookup numbers.
-- [DESIGN.md](DESIGN.md) explains the design decisions and how the pieces fit together.
-- [ROADMAP.md](ROADMAP.md) lists the milestones, all done.
-- [BACKLOG.md](BACKLOG.md) is the ranked list of features, all done.
-- [CHANGELOG.md](CHANGELOG.md) lists what changed in each version.
+[Quick start](#quick-start) · [Architecture](#architecture) · [Known limits](#known-limits) · [References](#further-reading)
 
 ## What it does
 
@@ -128,15 +123,11 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
 
 ## Further reading
 
-- [Benchmarks](docs/BENCHMARKS.md#benchmarks)
-
-- [Raft storage](docs/RAFT.md#raft-storage-layer)
-
-- [Concurrent access](docs/CONCURRENCY.md#one-writer-many-readers)
-
-- [SQL and shell reference](docs/SQL.md#catalog-and-types)
-
-- [Storage internals](docs/STORAGE.md#database-file-and-pager)
+- [SQL and shell reference](docs/SQL.md): types, queries, shell commands and indexes.
+- [Storage internals](docs/STORAGE.md): pager, buffer pool, B+tree, WAL and recovery.
+- [Concurrent access](docs/CONCURRENCY.md) and [Raft storage](docs/RAFT.md): separate Rust APIs.
+- [Benchmarks](docs/BENCHMARKS.md): methodology and historical results.
+- [Design notes](DESIGN.md), [roadmap](ROADMAP.md), [backlog](BACKLOG.md), and [changelog](CHANGELOG.md).
 
 ## Known limits
 
@@ -148,4 +139,4 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
 
 ## License
 
-MIT
+[MIT](LICENSE)
