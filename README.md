@@ -97,31 +97,30 @@ The repository has no Cargo dependencies. The tests cover query results, index m
 
 ## Use it from Rust
 
-Add Bedrock as a Git dependency from its repository, or as a path dependency on a local clone, in your `Cargo.toml`:
+Add Bedrock as a Git dependency, or use a `path` dependency pointing at a local checkout:
 
 ```toml
 [dependencies]
-bedrock = { git = "https://github.com/DanielMellen-University/Bedrock" }
+bedrock = { git = "https://github.com/DanielMellen-University/Bedrock.git" }
 ```
 
-Then open a file and run SQL:
+This example creates a new file in the working directory. `Database::create` refuses to overwrite an existing file. Use a fresh directory for each run.
 
 ```rust
-use bedrock::engine::Database;
+use bedrock::{engine::Database, shell::format_value};
 
 fn main() -> Result<(), Box<dyn std::error::Error>> {
-    let mut db = Database::open_or_create("shop.db")?;
-    db.execute_sql("CREATE TABLE IF NOT EXISTS items (id INTEGER PRIMARY KEY, name TEXT, price REAL)")?;
-    db.execute_sql("INSERT INTO items VALUES (1, 'lamp', 24.5), (2, 'desk', 180)")?;
-    let cheap = db.query("SELECT name FROM items WHERE price < 100 ORDER BY price")?;
-    for row in &cheap.rows {
-        println!("{}", bedrock::shell::format_value(&row[0]));
+    let mut db = Database::create("library-demo.db")?;
+    db.execute_sql("CREATE TABLE books (id INTEGER PRIMARY KEY, title TEXT NOT NULL)")?;
+    db.execute_sql("INSERT INTO books VALUES (1, 'The Wind in the Willows')")?;
+    for row in db.query("SELECT title FROM books")?.rows {
+        println!("{}", format_value(&row[0]));
     }
     Ok(())
 }
 ```
 
-`execute_sql` runs one or more statements and returns what each one did. `query` runs a single `SELECT` and returns a `QueryResult` with `columns` and `rows`. To share one database between threads, wrap it in `shared::SharedDatabase` (see [One writer, many readers](#one-writer-many-readers)).
+`execute_sql` returns a result for each statement. `query` returns the columns and rows of a single `SELECT`. Open the same file later with `Database::open`.
 
 ## Benchmarks
 
