@@ -30,70 +30,39 @@ The project is small enough to follow a query from SQL text to the 4 KiB pages i
 
 ## Quick start
 
-You need Git and a recent stable Rust toolchain (Rust 1.87 or newer; it uses `is_multiple_of`, which is stable since 1.87). If you do not have Rust, install it from [rustup.rs](https://rustup.rs).
-
-Clone and build:
+Use Git, a [current stable Rust toolchain](https://rustup.rs/), and a POSIX shell. The commands below were checked on Linux with Rust 1.94.1.
 
 ```sh
 git clone https://github.com/DanielMellen-University/Bedrock.git
 cd Bedrock
-cargo build --release
+cargo build --release --locked
+
+demo_dir=$(mktemp -d)
+./target/release/bedrock "$demo_dir/shop.db" <<'SQL'
+CREATE TABLE items (id INTEGER PRIMARY KEY, name TEXT NOT NULL, price REAL);
+INSERT INTO items VALUES (1, 'lamp', 24.5), (2, 'desk', 180), (3, 'chair', 75);
+CREATE INDEX items_price ON items (price);
+SELECT name, price FROM items WHERE price < 100 ORDER BY price;
+SQL
 ```
 
-Start the shell on a database file. The file is created if it does not exist:
-
-```sh
-./target/release/bedrock shop.db
-```
-
-`cargo run --release -- shop.db` does the same in one step. At the `bedrock>` prompt, type SQL ending with a semicolon, or a shell command starting with a dot:
+The query returns:
 
 ```text
-bedrock> CREATE TABLE items (
-   ...>     id INTEGER PRIMARY KEY,
-   ...>     name TEXT NOT NULL,
-   ...>     price REAL
-   ...> );
-Created table items
-bedrock> INSERT INTO items VALUES (1, 'lamp', 24.5), (2, 'desk', 180), (3, 'chair', 75);
-Inserted 3 rows
-bedrock> SELECT name, price FROM items WHERE price < 100 ORDER BY price;
 name  | price
 ------+------
 lamp  | 24.5
 chair | 75.0
 (2 rows)
-bedrock> SELECT COUNT(*), AVG(price) FROM items;
-COUNT(*) | AVG(price)
----------+------------------
-3        | 93.16666666666667
-(1 row)
-bedrock> UPDATE items SET price = price * 0.9 WHERE name = 'desk';
-Updated 1 row
-bedrock> DELETE FROM items WHERE name = 'chair';
-Deleted 1 row
-bedrock> .tables
-items
-bedrock> .schema items
-CREATE TABLE items (id INTEGER PRIMARY KEY, name TEXT NOT NULL, price REAL);
-bedrock> .quit
 ```
 
-The rows are saved in `shop.db`, so they are still there the next time you open the file. `.help` lists the supported statements and shell commands.
-
-To run a script instead of typing, pipe it in. Piped input runs without prompts:
+Open the same file in a new process to check persistence:
 
 ```sh
-printf 'SELECT name, price FROM items;\n' | ./target/release/bedrock shop.db
+printf 'SELECT COUNT(*) AS items FROM items;\n' | ./target/release/bedrock "$demo_dir/shop.db"
 ```
 
-```text
-name | price
------+------
-lamp | 24.5
-desk | 162.0
-(2 rows)
-```
+The count is `3`. To try the interactive shell on that file, run `./target/release/bedrock "$demo_dir/shop.db"`, then enter `.help`, `.tables`, or `.quit`. SQL statements end with a semicolon. The example leaves its database in the temporary directory so you can reopen it.
 
 ## Build and test
 
