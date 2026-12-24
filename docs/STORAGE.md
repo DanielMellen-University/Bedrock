@@ -106,3 +106,32 @@ trimmed to the last whole record. Damage anywhere earlier is an error.
 
 The buffer pool does not route its writes through `WalPager`, and the SQL engine
 does not use the log (see [Known limits](../README.md#known-limits)).
+
+## Crash recovery
+
+`bedrock::recovery::recover_files(db_path, wal_path)` brings a logged database back
+to a consistent state after the process died. It opens both files, which
+drops a torn final log record, and then makes three passes over the log:
+
+1. Analysis sorts every transaction into committed (it has a `Commit`
+   record), aborted (it has an `Abort` record) or in flight (neither).
+2. Redo copies the new page images of committed transactions into the
+   database file in log order, restoring commits that never reached the file.
+3. Undo copies the old page images of aborted and in flight transactions back
+   in reverse order, removing changes that reached the file without a commit.
+
+Afterwards the database file is synced and each in flight transaction gets an
+`Abort` record, so its id cannot be mistaken for a live one. The returned
+`RecoveryReport` counts the records read, the transactions of each kind and
+the pages redone and undone. `next_tx_id` is the first id that is safe to use
+for new transactions. Running recovery again gives the same pages.
+
+Recovery needs the log to be intact. A checksum failure anywhere but the final
+record, or records that do not fit together, return `InvalidData` before any
+page is changed. If an unfinished transaction wrote a page that a later
+committed transaction also wrote, the commit decides the page; the caller is
+expected to keep two transactions from changing one page at the same time.
+
+`tests/recovery.rs` includes a test that starts a child process, kills it at
+sixteen different points while it writes, and checks after each recovery that
+the database holds exactly the committed data.
