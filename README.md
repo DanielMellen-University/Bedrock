@@ -40,7 +40,11 @@ SELECT name, price FROM items WHERE price < 100 ORDER BY price;
 SQL
 ```
 
-The query returns:
+The Bedrock shell below was recorded against a disposable database with the same three rows. It shows the indexed query and `.tables` in a real interactive session.
+
+![Bedrock SQL shell returning lamp and chair for items priced below 100](docs/bedrock-sql-demo.png)
+
+[Raw terminal recording](docs/bedrock-sql-demo.cast). The query returns:
 
 ```text
 name  | price

@@ -1,0 +1,12 @@
+{"version": 2, "width": 94, "height": 17, "title": "Bedrock 1.0.0 SQL demo"}
+[0.0021, "o", "Bedrock 1.0.0. Enter .help for help.\r\nbedrock> "]
+[0.4525, "o", "CREATE TABLE items (id INTEGER PRIMARY KEY, name TEXT, price REAL);\r\n"]
+[0.4525, "o", "Created table items\r\n"]
+[0.4526, "o", "bedrock> "]
+[0.9028, "o", "INSERT INTO items VALUES (1, 'lamp', 24.5), (2, 'desk', 180), (3, 'chair', 75);\r\n"]
+[0.9032, "o", "Inserted 3 rows\r\nbedrock> "]
+[1.3536, "o", "CREATE INDEX items_price ON items (price);\r\n"]
+[1.3551, "o", "Created index items_price\r\nbedrock> "]
+[1.8056, "o", "SELECT name, price FROM items WHERE price < 100 ORDER BY price;\r\n"]
+[1.806, "o", "name  | price\r\n------+------\r\nlamp  | 24.5\r\nchair | 75.0\r\n(2 rows)\r\nbedrock> "]
+[2.2583, "o", ".tables\r\nitems\r\nbedrock> "]
