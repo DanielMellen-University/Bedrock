@@ -9,7 +9,7 @@ The project is small enough to follow a query from SQL text to the 4 KiB pages i
 **Durability boundary:** SQL writes are synced to the database file, but they do not go through the write-ahead log. Crash recovery and checkpoints are available to callers of the separate page API. See [known limits](#known-limits).
 
 - [Quick start](#quick-start) builds the shell and runs a first session.
-- [Benchmarks](#benchmarks) has insert and lookup numbers.
+- [Benchmarks](docs/BENCHMARKS.md#benchmarks) has insert and lookup numbers.
 - [DESIGN.md](DESIGN.md) explains the design decisions and how the pieces fit together.
 - [ROADMAP.md](ROADMAP.md) lists the milestones, all done.
 - [BACKLOG.md](BACKLOG.md) is the ranked list of features, all done.
@@ -122,36 +122,9 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
 
 `execute_sql` returns a result for each statement. `query` returns the columns and rows of a single `SELECT`. Open the same file later with `Database::open`.
 
-## Benchmarks
-
-`examples/bench.rs` times inserts and lookups with `std::time::Instant`. It uses only the standard library. Run it with:
-
-```sh
-cargo run --release --example bench
-```
-
-Pass a row count to change the default of 100,000, as in `cargo run --release --example bench -- 50000`.
-
-What it measures, all with 100,000 rows and keys in random order:
-
-- **B-tree insert** and **B-tree lookup**: 8 byte keys and 8 byte values inserted straight into `btree::BTree` through a 1024 page buffer pool. The insert time includes the final flush to disk. Lookups run 100,000 times.
-- **SQL insert**: `INSERT` statements of 500 rows each into a table with `id INTEGER PRIMARY KEY, name TEXT, price REAL`, once without an index and once with a secondary index on `id`. Each statement is synced to disk before it returns.
-- **SQL lookup by id**: `SELECT name FROM t WHERE id = ?` with a different id each time. Without an index the query scans the whole table, so it runs 200 times; with the index it runs 100,000 times.
-
-Numbers below are from December 14, 2026 on a Linux x86_64 machine: 8 vCPUs (Intel Xeon), 15 GiB of RAM, Debian 13, rustc 1.100.1, release build, database files in the temporary directory. They are the median of three runs. Expect different numbers on other hardware and disks.
-
-| Benchmark | Operations | Time | Per second |
-| --- | ---: | ---: | ---: |
-| B-tree insert, random keys | 100,000 | 3.926 s | 25,468 |
-| B-tree lookup, random keys | 100,000 | 3.389 s | 29,510 |
-| SQL insert, no index | 100,000 | 7.315 s | 13,671 |
-| SQL insert, one secondary index | 100,000 | 10.893 s | 9,181 |
-| SQL lookup by id, full scan | 200 | 6.119 s | 33 |
-| SQL lookup by id, secondary index | 100,000 | 4.851 s | 20,615 |
-
-The index makes a lookup by id roughly 600 times faster than a full scan at this size, and the gap grows with the table because a scan reads every row. Inserts with the index are slower because each row also updates the index tree.
-
 ## Further reading
+
+- [Benchmarks](docs/BENCHMARKS.md#benchmarks)
 
 - [Raft storage](docs/RAFT.md#raft-storage-layer)
 
