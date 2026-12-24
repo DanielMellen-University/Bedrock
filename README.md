@@ -151,19 +151,6 @@ Numbers below are from December 14, 2026 on a Linux x86_64 machine: 8 vCPUs (Int
 
 The index makes a lookup by id roughly 600 times faster than a full scan at this size, and the gap grows with the table because a scan reads every row. Inserts with the index are slower because each row also updates the index tree.
 
-## Database file and pager
-
-`bedrock::pager::Pager` provides uncached, fixed 4 KiB page storage.
-`Pager::create` refuses to overwrite existing files; `Pager::open` validates
-the header and requires a whole number of pages. The first 4 KiB are reserved
-for the header: eight magic bytes, a little-endian `u32` format version,
-a little-endian `u32` page size, and reserved zero bytes. Data page zero
-follows the header. `append_page` allocates a page, `read_page` and
-`write_page` address existing pages, and `sync` flushes the underlying file.
-
-Use a single pager per file. The pager itself does not cache, log or lock. A failed write may leave
-partial data on disk, which the log and crash recovery repair.
-
 ## Buffer pool
 
 `bedrock::buffer_pool::BufferPool` takes ownership of a pager and a nonzero
@@ -632,6 +619,10 @@ prefix and rewrites the journal so it shrinks. `tests/ballot_storage.rs` runs
 [Ballot](https://github.com/DanielMellen-University/Ballot)'s storage tests
 against it, plus crash cases at every byte of a record and a random comparison
 with a reference store. The full list of guarantees is in the module docs.
+
+## Further reading
+
+- [Storage internals](docs/STORAGE.md#database-file-and-pager)
 
 ## Known limits
 
