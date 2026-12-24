@@ -84,10 +84,16 @@ Start with [the shell](src/main.rs), [the SQL engine](src/engine.rs), and [the p
 
 ## Build and test
 
+The [Rust CI workflow](.github/workflows/rust.yml) checks formatting, Clippy, tests, and docs on Linux. Run the same checks from the checkout with a stable toolchain that includes `rustfmt` and `clippy`:
+
 ```sh
-cargo build
-cargo test
+cargo fmt --check
+cargo clippy --locked --all-targets -- -D warnings
+cargo test --locked
+RUSTDOCFLAGS=-Dwarnings cargo doc --locked --no-deps
 ```
+
+The repository has no Cargo dependencies. The tests cover query results, index maintenance, and the lower-level storage and recovery APIs.
 
 ## Use it from Rust
 
