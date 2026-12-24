@@ -73,7 +73,7 @@ a `BTreeMap`, running `check` as they go.
 
 Tables keep their rows in page chains instead of the tree, freed pages are not
 reused, and tree writes do not go through the log. Secondary indexes do use
-the tree (see [Secondary indexes](../README.md#secondary-indexes)).
+the tree (see [Secondary indexes](SQL.md#secondary-indexes)).
 
 ## Write-ahead log
 

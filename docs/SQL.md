@@ -190,3 +190,51 @@ a bad row imports nothing). Piped input runs as a script with
 no prompts, so `cargo run -- shop.db < setup.sql` works too. A failed
 statement prints an error and the session goes on; a script with any error
 exits with status 1.
+
+## Secondary indexes
+
+`CREATE [UNIQUE] INDEX name ON table (col, ...)` builds a B-tree over the
+rows already in the table, and `DROP INDEX` removes it. The definition
+and the tree's root page live in the catalog, so indexes survive closing and
+reopening the file.
+
+```sql
+CREATE TABLE orders (id INTEGER PRIMARY KEY, customer TEXT, total REAL);
+CREATE INDEX orders_customer ON orders (customer, total);
+SELECT id FROM orders WHERE customer = 'ada' AND total >= 50;
+```
+
+Each index key is the row's indexed values followed by the row's location
+(its page and slot), so many rows can share a value. Values are encoded so
+that comparing keys as bytes sorts them the way `Value::compare` does:
+`NULL` first, numbers by value, text and blobs by bytes.
+
+Every `INSERT`, `UPDATE` and `DELETE` keeps the table's indexes in step.
+Before anything is written, each key is checked to fit in a tree node (about
+1000 bytes of indexed values) and `UNIQUE` indexes reject duplicates the way
+`UNIQUE` columns do, with `NULL`s allowed to repeat. A rewrite after an
+`UPDATE` or `DELETE` can move rows, so the index then deletes the keys
+that no longer match a row and inserts the new ones.
+
+A `SELECT` uses an index when its `WHERE` clause has `AND`ed conditions
+that compare a column with a constant: `=`, `<`, `<=`, `>`, `>=`, `BETWEEN` or
+`IS NULL`. An index serves equality on its leading columns and then a range
+on the next one, and the index matching the most columns wins. The lookup
+reads only the index pages on the way and the table pages that hold the
+matching rows; the full `WHERE` still runs on those rows. Without
+`ORDER BY`, rows found through an index come back in index order.
+The Rust method `Database::explain` shows the choice without running the query. `EXPLAIN` is not a statement accepted by the shell:
+
+```rust
+assert_eq!(
+    db.explain("SELECT id FROM orders WHERE customer = 'ada' AND total >= 50")?,
+    "SEARCH orders USING INDEX orders_customer (customer = ? AND total >= ?)"
+);
+assert_eq!(db.explain("SELECT id FROM orders WHERE total > 10")?, "SCAN orders");
+```
+
+`tests/index.rs` runs hundreds of random `WHERE` clauses against two
+copies of the same table, one indexed and one not, through inserts, updates
+and deletes, and checks that both return the same rows. Another test damages
+a table page and shows that an index lookup that never needs that page still
+works while a full scan fails.
