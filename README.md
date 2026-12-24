@@ -151,18 +151,6 @@ Numbers below are from December 14, 2026 on a Linux x86_64 machine: 8 vCPUs (Int
 
 The index makes a lookup by id roughly 600 times faster than a full scan at this size, and the gap grows with the table because a scan reads every row. Inserts with the index are slower because each row also updates the index tree.
 
-## Buffer pool
-
-`bedrock::buffer_pool::BufferPool` takes ownership of a pager and a nonzero
-page capacity. Reads hit memory after the first load. Editing marks a
-page dirty; the least recently used page is evicted when capacity is
-reached, with write-back first if it was dirty. `append_page` writes through
-without occupying a frame or evicting any cached data.
-
-Call `flush()` to write dirty pages and sync the file before closing; dropping
-the pool does not flush. The pool does not write to the log.
-Use only one pager or pool per file.
-
 ## B-tree
 
 `bedrock::btree::BTree` is a B+tree of byte keys and byte values stored in
