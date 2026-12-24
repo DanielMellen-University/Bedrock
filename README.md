@@ -151,33 +151,9 @@ Numbers below are from December 14, 2026 on a Linux x86_64 machine: 8 vCPUs (Int
 
 The index makes a lookup by id roughly 600 times faster than a full scan at this size, and the gap grows with the table because a scan reads every row. Inserts with the index are slower because each row also updates the index tree.
 
-## Raft storage layer
-
-`bedrock::raftlog` keeps what a Raft node must not lose: the current term and
-vote, the log, a snapshot and a small key-value store. Entries are opaque byte
-payloads, so the layer has no idea what a command is.
-
-```rust
-use bedrock::raftlog::{HardState, LogEntry, RaftStore};
-
-fn main() -> Result<(), bedrock::raftlog::RaftLogError> {
-    let mut store = RaftStore::open("node1")?;
-    store.save_hard_state(HardState { term: 2, voted_for: Some(1) })?;
-    store.append(&[LogEntry::new(1, 2, b"put x 1".to_vec())])?;
-    Ok(())
-}
-```
-
-Every call is one checksummed record in a single journal file, synced before
-the call returns, so a crash leaves it applied or not applied and a torn last
-record is cut off on open. Appends must be contiguous with terms that never go
-down, `truncate_from` drops a log suffix, and `save_snapshot` drops the covered
-prefix and rewrites the journal so it shrinks. `tests/ballot_storage.rs` runs
-[Ballot](https://github.com/DanielMellen-University/Ballot)'s storage tests
-against it, plus crash cases at every byte of a record and a random comparison
-with a reference store. The full list of guarantees is in the module docs.
-
 ## Further reading
+
+- [Raft storage](docs/RAFT.md#raft-storage-layer)
 
 - [Concurrent access](docs/CONCURRENCY.md#one-writer-many-readers)
 
