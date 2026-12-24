@@ -15,18 +15,12 @@ The project is small enough to follow a query from SQL text to the 4 KiB pages i
 - [BACKLOG.md](BACKLOG.md) is the ranked list of features, all done.
 - [CHANGELOG.md](CHANGELOG.md) lists what changed in each version.
 
-## Features
+## What it does
 
-- One database file made of fixed 4 KiB pages, with a buffer pool that caches pages in memory.
-- B-tree for secondary indexes, with lookup, range scans, insert, delete and rebalancing.
-- Write-ahead log, crash recovery and checkpoints as a lower level API (see [Known limits](#known-limits)).
-- SQL: CREATE and DROP TABLE, INSERT, SELECT with WHERE, UPDATE and DELETE, with INTEGER, REAL, TEXT and BLOB columns and PRIMARY KEY, UNIQUE and NOT NULL checks.
-- Secondary and UNIQUE indexes, with index lookups for WHERE conditions and EXPLAIN.
-- INNER, LEFT and CROSS JOIN, aggregates with GROUP BY and HAVING, ORDER BY, LIMIT and OFFSET.
-- Command-line shell with .tables, .schema, .timer and CSV import.
-- One writer and many readers from several threads, and snapshot reads (MVCC) where a reader keeps its snapshot while the writer commits newer rows.
-- Raft storage layer in `bedrock::raftlog` that [Ballot](https://github.com/DanielMellen-University/Ballot) can use as its storage backend.
-- Only the Rust standard library, no crates.
+- Run SQL from the shell or from `bedrock::engine::Database`: create tables, insert, filter, update and delete rows, join tables, and group results. The shell also imports CSV.
+- Use B+tree secondary indexes for supported filters. The Rust API exposes `Database::explain` to see whether a query takes that path.
+- Share a database within one process using a reader-writer lock or use in-memory MVCC snapshots, depending on the API you choose.
+- Use the separate page-level WAL and recovery APIs, or the Raft journal used by [Ballot](https://github.com/DanielMellen-University/Ballot). Neither is the SQL shell’s write path.
 
 ## Quick start
 
