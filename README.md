@@ -58,6 +58,30 @@ printf 'SELECT COUNT(*) AS items FROM items;\n' | ./target/release/bedrock "$dem
 
 The count is `3`. To try the interactive shell on that file, run `./target/release/bedrock "$demo_dir/shop.db"`, then enter `.help`, `.tables`, or `.quit`. SQL statements end with a semicolon. The example leaves its database in the temporary directory so you can reopen it.
 
+## Architecture
+
+The shell and the Rust API share an engine. That engine parses SQL, looks up the schema, then either scans table pages or uses an index range to find matching rows. It applies the remaining filter either way.
+
+```mermaid
+flowchart TD
+    CLI["SQL shell"] --> Engine["Database engine"]
+    API["Embedded Rust caller"] --> Engine
+    Engine --> Parse["Lexer and parser"]
+    Parse --> Exec["Statement executor"]
+    Exec --> Catalog["Catalog and types"]
+    Exec --> Scan["Table page chains"]
+    Exec --> Index["Secondary B+tree indexes"]
+    Catalog --> Pager["4 KiB pager"]
+    Scan --> Pager
+    Index --> Pager
+    Pager --> DB["Database file"]
+    Low["Separate page-level caller"] --> WAL["WalPager and log"]
+    WAL --> Pager
+    WAL --> Log["Separate WAL file"]
+```
+
+Start with [the shell](src/main.rs), [the SQL engine](src/engine.rs), and [the pager](src/pager.rs). The [design notes](DESIGN.md) explain the other APIs and trade-offs.
+
 ## Build and test
 
 ```sh
