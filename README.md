@@ -1,5 +1,7 @@
 # Bedrock
 
+[![Rust stable CI](https://github.com/DanielMellen-University/Bedrock/actions/workflows/rust.yml/badge.svg?branch=main)](https://github.com/DanielMellen-University/Bedrock/actions/workflows/rust.yml) [![MIT license](https://img.shields.io/badge/License-MIT-blue.svg)](LICENSE)
+
 Bedrock is a Rust database library and a SQL shell. Open a local file, run a query, and close it again. There is no server to configure and no dependency outside the Rust standard library.
 
 The project is small enough to follow a query from SQL text to the 4 KiB pages it reads. Tables store rows in page chains. Secondary indexes use a B+tree, so a matching filter can find rows without scanning the whole table.
