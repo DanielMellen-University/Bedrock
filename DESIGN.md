@@ -18,8 +18,6 @@ Data is stored on disk in fixed-size 4 KiB pages. Tables keep their rows in chai
 | Concurrency | One writer, many readers, plus snapshot reads that never wait for the writer (MVCC). |
 | SQL | CREATE TABLE, INSERT, SELECT with WHERE, UPDATE, DELETE, indexes, joins, and aggregates (COUNT, SUM, AVG, MIN, MAX, GROUP BY) |
 
-All backlog items are done.
-
 ## How it works
 
 From the bottom up:
@@ -41,7 +39,7 @@ SQL text, to tokens (lexer), to a syntax tree (parser), to the engine, which use
 
 ## Dependencies
 
-- Ballot uses Bedrock for storage through `bedrock::raftlog` (backlog item 19). The API is in place, Ballot's storage tests run against it, and Ballot stores its log and state in Bedrock when built with its optional `bedrock` feature.
+- Ballot uses Bedrock for storage through `bedrock::raftlog`. The API is in place, Ballot's storage tests run against it, and Ballot stores its log and state in Bedrock when built with its optional `bedrock` feature.
 
 ## Concepts to understand
 
