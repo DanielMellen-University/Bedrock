@@ -127,7 +127,7 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
 - [Storage internals](docs/STORAGE.md): pager, buffer pool, B+tree, WAL and recovery.
 - [Concurrent access](docs/CONCURRENCY.md) and [Raft storage](docs/RAFT.md): separate Rust APIs.
 - [Benchmarks](docs/BENCHMARKS.md): methodology and historical results.
-- [Design notes](DESIGN.md), [roadmap](ROADMAP.md), [backlog](BACKLOG.md), and [changelog](CHANGELOG.md).
+- [Design notes](DESIGN.md), [roadmap](ROADMAP.md), and [changelog](CHANGELOG.md).
 
 ## Known limits
 
